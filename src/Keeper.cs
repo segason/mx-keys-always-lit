@@ -784,6 +784,10 @@ namespace MxBacklight
                 Log(Label(s) + (s.SteadyCapable
                     ? ": has the factory light test, so its light can be held steadily"
                     : ": steady light is not possible (" + why + "), refreshing instead"));
+                if (settings.Verbose && s.Target.LightTestFound != null)
+                {
+                    Log(Label(s) + ": it came with " + s.Target.LightTestFound);
+                }
             }
             if (!s.SteadyCapable) return 0;
             return BatteryLow(s) ? -1 : 1;      // battery low: the next round finds this keyboard not wanted

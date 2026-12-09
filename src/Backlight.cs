@@ -210,6 +210,13 @@ namespace MxBacklight
         public bool LightTestArmed { get { return hiddenOn || LightTestOn; } }
 
         /// <summary>
+        /// What the keyboard reported about the light test before this program touched it, for the log.
+        /// A keyboard can come back from another computer, from being switched off, or from a crash
+        /// of this program, and this tells what it kept.
+        /// </summary>
+        public string LightTestFound { get; private set; }
+
+        /// <summary>
         /// Looks for the factory light test. 1 = the keyboard has it and it can switch the backlight,
         /// 0 = it cannot be used here (why says what is missing), -1 = the keyboard did not answer.
         /// Leaves the hidden switch on when the answer is 1, because the hold needs it.
@@ -226,6 +233,13 @@ namespace MxBacklight
             if (test == 0) { why = "the keyboard has no factory light test"; return 0; }
             hiddenIndex = hidden;
             lightTestIndex = test;
+            bool first = LightTestFound == null;
+            if (first)
+            {
+                byte[] was = CallFeature(hiddenIndex, 0, null, 700, 2, false, out error);
+                LightTestFound = was == null || was.Length < 1 ? "hidden features unknown"
+                    : (was[0] != 0 ? "hidden features on" : "hidden features off");
+            }
             if (!SwitchHidden(true, out error))
             {
                 why = "the hidden features could not be switched on (error " + error + ")";
@@ -251,6 +265,12 @@ namespace MxBacklight
                 int ignored;
                 SwitchHidden(false, out ignored);
                 return 0;
+            }
+            if (first)
+            {
+                byte[] state = CallFeature(lightTestIndex, 1, null, 700, 2, false, out error);
+                LightTestFound += state == null || state.Length < 3 ? ", light test unknown"
+                    : ((state[0] & LightTestBacklight) != 0 ? ", light test on" : ", light test off");
             }
             return 1;
         }
