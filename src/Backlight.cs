@@ -49,6 +49,7 @@ namespace MxBacklight
         public int BatteryIndex;        // feature index of the battery feature, 0 if absent
         public int BatteryFeature;      // 0x1000 (BATTERY_STATUS), 0x1004 (UNIFIED_BATTERY) or 0
         public string Name = "";
+        private int featureSetIndex = -1;       // see FeatureIndex
         private int mark;
 
         private BacklightTarget(HidppLink link, int device)
@@ -68,7 +69,48 @@ namespace MxBacklight
             }
         }
 
-        private static int FeatureIndex(HidppLink link, int device, int feature, int timeoutMs, int tries, out int version, out int error)
+        // Looks a feature up. Root answers with an index only, not with the feature it answers for, so
+        // when a lookup had to be sent twice, the late answer to the first send can pass for the answer to
+        // the next lookup. That happened on Dec 9 2026 (the keyboard's name came out as its battery data),
+        // and a wrong index sends commands to the wrong feature. So answers that came in before are put
+        // aside, an index found is confirmed through FeatureSet, whose answer names the feature at that
+        // index, and an index that does not check out is looked up again. featureSet is FeatureSet's
+        // index once confirmed (1), 0 when this keyboard has none to use, -1 while not known: kept by the caller.
+        private static int FeatureIndex(HidppLink link, int device, int feature, int timeoutMs, int tries,
+            ref int featureSet, out int version, out int error)
+        {
+            version = 0;
+            error = HidppLink.ErrTimeout;
+            for (int round = 0; round < 3; round++)
+            {
+                if (round > 0) Thread.Sleep(timeoutMs);     // lets a late answer arrive, to be put aside
+                link.StashPending();
+                int index = AskRoot(link, device, feature, timeoutMs, tries, out version, out error);
+                if (index < 0) return -1;
+                if (featureSet < 0)
+                {
+                    featureSet = FindFeatureSet(link, device, timeoutMs);
+                    if (featureSet < 0) break;              // not clear yet: no answer for now
+                }
+                if (featureSet == 0) return index;          // nothing to confirm with: as before
+                if (index == 0)
+                {
+                    // "Not there" cannot be confirmed through FeatureSet, and a late answer about a missing
+                    // feature says 0 too. So it counts once Root has said it twice.
+                    if (round == 0) continue;
+                    return 0;
+                }
+                int atVersion;
+                int at = FeatureAt(link, device, featureSet, index, timeoutMs, out atVersion);
+                if (at == feature) { version = atVersion; return index; }
+                if (at == FeatureSetRefused) return index;
+            }
+            version = 0;
+            error = HidppLink.ErrTimeout;
+            return -1;
+        }
+
+        private static int AskRoot(HidppLink link, int device, int feature, int timeoutMs, int tries, out int version, out int error)
         {
             version = 0;
             error = HidppLink.ErrTimeout;
@@ -79,6 +121,53 @@ namespace MxBacklight
                 if (error != HidppLink.ErrTimeout) return -1;   // HID++ error: not a HID++ 2.0 device, or nothing in this slot
             }
             return -1;
+        }
+
+        private const int FeatureSetFeature = 0x0001;
+        private const int FeatureSetRefused = -2;
+
+        // FeatureSet sits at index 1. That index is used only once Root has said so and FeatureSet itself,
+        // asked what is at index 1, has named itself: no command goes to an index that could hold another
+        // feature. One other answer from Root may be a late one, so FeatureSet counts as missing only after
+        // the same other answer three times. 1 = confirmed, 0 = cannot be used, -1 = not clear yet.
+        private static int FindFeatureSet(HidppLink link, int device, int timeoutMs)
+        {
+            int last = int.MinValue;
+            int same = 0;
+            for (int i = 0; i < 3; i++)
+            {
+                if (i > 0) Thread.Sleep(timeoutMs);
+                link.StashPending();
+                int version, error;
+                int index = AskRoot(link, device, FeatureSetFeature, timeoutMs, 2, out version, out error);
+                if (index < 0) return -1;
+                if (index == 1)
+                {
+                    int atVersion;
+                    int at = FeatureAt(link, device, 1, 1, timeoutMs, out atVersion);
+                    if (at == FeatureSetFeature) return 1;
+                    if (at == -1) return -1;
+                    index = -1;     // Root says 1, but what is there does not call itself FeatureSet
+                }
+                if (index == last) same++;
+                else { last = index; same = 1; }
+            }
+            return same >= 3 ? 0 : -1;
+        }
+
+        // The feature at an index, as FeatureSet names it, with its version. -1 = no answer,
+        // FeatureSetRefused = an error answer.
+        private static int FeatureAt(HidppLink link, int device, int featureSet, int index, int timeoutMs, out int version)
+        {
+            version = 0;
+            int error = HidppLink.ErrTimeout;
+            for (int i = 0; i < 2; i++)
+            {
+                byte[] r = link.Request(device, featureSet, 1, new byte[] { (byte)index }, timeoutMs, out error);
+                if (r != null && r.Length >= 2) { version = r.Length >= 4 ? r[3] : 0; return (r[0] << 8) | r[1]; }
+                if (error != HidppLink.ErrTimeout) break;
+            }
+            return error == HidppLink.ErrTimeout || error == HidppLink.ErrWrite ? -1 : FeatureSetRefused;
         }
 
         /// <summary>Returns the keyboard at this device index if it has a backlight, else null.</summary>
@@ -96,14 +185,18 @@ namespace MxBacklight
         public static BacklightTarget Probe(HidppLink link, int device, int timeoutMs, int tries, out int error)
         {
             int version;
-            int index = FeatureIndex(link, device, 0x1982, timeoutMs, tries, out version, out error);
+            int featureSet = -1;
+            int index = FeatureIndex(link, device, 0x1982, timeoutMs, tries, ref featureSet, out version, out error);
             if (index < 0) return null;
             if (index == 0) { error = NoBacklight; return null; }
             BacklightTarget t = new BacklightTarget(link, device);
             t.Index = index;
             t.Version = version;
             int v, e;
-            int battery = FeatureIndex(link, device, 0x1000, timeoutMs, 2, out v, out e);
+            // No clear answer about the battery or the name: the whole keyboard is looked at again later,
+            // rather than kept without them.
+            int battery = FeatureIndex(link, device, 0x1000, timeoutMs, 2, ref featureSet, out v, out e);
+            if (battery < 0) { error = HidppLink.ErrTimeout; return null; }
             if (battery > 0)
             {
                 t.BatteryIndex = battery;
@@ -111,15 +204,18 @@ namespace MxBacklight
             }
             else
             {
-                battery = FeatureIndex(link, device, 0x1004, timeoutMs, 2, out v, out e);
+                battery = FeatureIndex(link, device, 0x1004, timeoutMs, 2, ref featureSet, out v, out e);
+                if (battery < 0) { error = HidppLink.ErrTimeout; return null; }
                 if (battery > 0)
                 {
                     t.BatteryIndex = battery;
                     t.BatteryFeature = 0x1004;
                 }
             }
-            int nameIndex = FeatureIndex(link, device, 0x0005, timeoutMs, 2, out v, out e);
+            int nameIndex = FeatureIndex(link, device, 0x0005, timeoutMs, 2, ref featureSet, out v, out e);
+            if (nameIndex < 0) { error = HidppLink.ErrTimeout; return null; }
             if (nameIndex > 0) t.Name = ReadName(link, device, nameIndex, timeoutMs);
+            t.featureSetIndex = featureSet;
             error = 0;
             return t;
         }
@@ -127,23 +223,46 @@ namespace MxBacklight
         private static string ReadName(HidppLink link, int device, int nameIndex, int timeoutMs)
         {
             int err;
-            byte[] r = link.Request(device, nameIndex, 0, null, timeoutMs, out err);
+            byte[] r = AskSettled(link, device, nameIndex, 0, null, timeoutMs, out err);
             if (r == null || r.Length < 1) return "";
             int length = r[0];
             StringBuilder sb = new StringBuilder();
             while (sb.Length < length)
             {
-                r = link.Request(device, nameIndex, 1, new byte[] { (byte)sb.Length }, timeoutMs, out err);
+                r = AskSettled(link, device, nameIndex, 1, new byte[] { (byte)sb.Length }, timeoutMs, out err);
                 if (r == null) break;
                 int before = sb.Length;
                 for (int i = 0; i < r.Length && sb.Length < length; i++)
                 {
-                    if (r[i] == 0) break;
+                    if (r[i] < 0x20) break;         // the end of the name, or not a name at all
                     sb.Append((char)r[i]);
                 }
                 if (sb.Length == before) break;
             }
             return sb.ToString();
+        }
+
+        // One question, asked a second time when it got no answer. After a second time, the answer to the
+        // first may still come: it is waited for and put aside, so that the next question cannot take it.
+        private static byte[] AskSettled(HidppLink link, int device, int feature, int function, byte[] args, int timeoutMs, out int error)
+        {
+            error = HidppLink.ErrTimeout;
+            link.StashPending();
+            for (int i = 0; i < 2; i++)
+            {
+                byte[] r = link.Request(device, feature, function, args, timeoutMs, out error);
+                if (r != null)
+                {
+                    if (i > 0)
+                    {
+                        Thread.Sleep(timeoutMs);
+                        link.StashPending();
+                    }
+                    return r;
+                }
+                if (error != HidppLink.ErrTimeout) return null;
+            }
+            return null;
         }
 
         /// <summary>Calls a function of the backlight feature and waits for the reply.</summary>
@@ -240,10 +359,10 @@ namespace MxBacklight
         {
             why = "";
             int version, error;
-            int hidden = FeatureIndex(Link, Device, HiddenSwitchFeature, 700, 2, out version, out error);
+            int hidden = FeatureIndex(Link, Device, HiddenSwitchFeature, 700, 2, ref featureSetIndex, out version, out error);
             if (hidden < 0) { why = "no answer"; return -1; }
             if (hidden == 0) { why = "the keyboard has no switch for hidden features"; return 0; }
-            int test = FeatureIndex(Link, Device, LightTestFeature, 700, 2, out version, out error);
+            int test = FeatureIndex(Link, Device, LightTestFeature, 700, 2, ref featureSetIndex, out version, out error);
             if (test < 0) { why = "no answer"; return -1; }
             if (test == 0) { why = "the keyboard has no factory light test"; return 0; }
             hiddenIndex = hidden;
@@ -508,10 +627,10 @@ namespace MxBacklight
         {
             why = "";
             int version, error;
-            int reprog = FeatureIndex(Link, Device, ReprogFeature, 700, 2, out version, out error);
+            int reprog = FeatureIndex(Link, Device, ReprogFeature, 700, 2, ref featureSetIndex, out version, out error);
             if (reprog < 0) { why = "no answer"; return -1; }
             if (reprog == 0) { why = "the keyboard cannot hand its keys to a program"; return 0; }
-            int change = FeatureIndex(Link, Device, ChangeHostFeature, 700, 2, out version, out error);
+            int change = FeatureIndex(Link, Device, ChangeHostFeature, 700, 2, ref featureSetIndex, out version, out error);
             if (change < 0) { why = "no answer"; return -1; }
             if (change == 0) { why = "the keyboard cannot be told to change computers"; return 0; }
             byte[] host = CallFeature(change, 0, null, 700, 2, false, out error);
@@ -526,20 +645,34 @@ namespace MxBacklight
                 why = "the keyboard did not list its keys (error " + error + ")";
                 return count == null && !Refused(error) ? -1 : 0;
             }
-            System.Collections.Generic.List<int> keys = new System.Collections.Generic.List<int>();
-            for (int i = 0; i < count[0] && keys.Count < 3; i++)
+            // The answer about a control names the control but not its place in the list. A late answer
+            // about the control before shows up as the same control twice, and the control asked about
+            // goes missing. Every control is in the list once, so a repeat means: read the list again.
+            System.Collections.Generic.List<int> keys = null;
+            for (int pass = 0; pass < 2 && keys == null; pass++)
             {
-                byte[] info = CallFeature(reprog, 1, new byte[] { (byte)i }, 700, 2, false, out error);
-                if (info == null)
+                if (pass > 0) Thread.Sleep(700);
+                Link.StashPending();
+                System.Collections.Generic.List<int> found = new System.Collections.Generic.List<int>();
+                System.Collections.Generic.HashSet<int> seen = new System.Collections.Generic.HashSet<int>();
+                bool repeat = false;
+                for (int i = 0; i < count[0] && found.Count < 3; i++)
                 {
-                    if (Refused(error)) continue;
-                    why = "no answer";
-                    return -1;
+                    byte[] info = CallFeature(reprog, 1, new byte[] { (byte)i }, 700, 2, false, out error);
+                    if (info == null)
+                    {
+                        if (Refused(error)) continue;
+                        why = "no answer";
+                        return -1;
+                    }
+                    if (info.Length < 5) continue;
+                    int cid = (info[0] << 8) | info[1];
+                    if (!seen.Add(cid)) { repeat = true; break; }
+                    if (cid >= FirstSwitchKey && cid < FirstSwitchKey + 3 && (info[4] & Divertable) != 0) found.Add(cid);
                 }
-                if (info.Length < 5) continue;
-                int cid = (info[0] << 8) | info[1];
-                if (cid >= FirstSwitchKey && cid < FirstSwitchKey + 3 && (info[4] & Divertable) != 0) keys.Add(cid);
+                if (!repeat) keys = found;
             }
+            if (keys == null) { why = "no clear answer about its keys"; return -1; }
             if (keys.Count == 0) { why = "its Easy-Switch keys cannot be handed to a program"; return 0; }
             reprogIndex = reprog;
             changeHostIndex = change;
