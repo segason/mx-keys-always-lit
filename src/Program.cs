@@ -18,8 +18,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MX Keys Always Lit")]
 [assembly: AssemblyProduct("MX Keys Always Lit")]
 [assembly: AssemblyDescription("Keeps the backlight of a Logitech MX Keys keyboard on")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace MxBacklight
 {
