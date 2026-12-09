@@ -108,7 +108,8 @@ SteadyRepeatSeconds = 1
 # While the light is held, the Easy-Switch keys (1, 2, 3) come to this program instead of the
 # keyboard. A press hands the light back to the keyboard, then changes computers as the key would.
 #   - pairing a new device (holding a key down for 3 seconds) needs a pause first: Pause in the menu
-#   - if this program is stopped hard, the keys do nothing until the keyboard is switched off and on
+#   - if this program is stopped hard, the keys do nothing until the keyboard is switched off and
+#     on, or this program starts again
 # no = the keys stay with the keyboard. A keyboard that changes computers while the light is held
 # then stays lit over there, with its own backlight off, until it comes back or is switched off and on.
 HandleEasySwitchKeys = yes
