@@ -1,0 +1,4 @@
+# Batch files only work reliably with Windows line endings: keep them exactly as they are,
+# also in the ZIP download.
+* text=auto
+*.cmd -text

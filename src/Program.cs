@@ -1,0 +1,651 @@
+// The tray program around the keep-alive engine: an icon near the clock with the battery switch,
+// pause, "start with Windows", the settings file and the log.
+// Written in C# 5 so that the compiler that ships with Windows can build it.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("MX Keys Always Lit")]
+[assembly: AssemblyProduct("MX Keys Always Lit")]
+[assembly: AssemblyDescription("Keeps the backlight of a Logitech MX Keys keyboard on")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+
+namespace MxBacklight
+{
+    /// <summary>A small log file next to the program. Starts over when it reaches about 1 MB.</summary>
+    internal sealed class FileLog
+    {
+        private const long MaxBytes = 1000000;
+        private readonly string path;
+        private readonly object gate = new object();
+
+        public FileLog(string path)
+        {
+            this.path = path;
+        }
+
+        public string FilePath { get { return path; } }
+
+        public void Write(string message)
+        {
+            string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
+                + " " + message + Environment.NewLine;
+            lock (gate)
+            {
+                try
+                {
+                    FileInfo file = new FileInfo(path);
+                    if (file.Exists && file.Length > MaxBytes)
+                    {
+                        string previous = path + ".1";
+                        if (File.Exists(previous)) File.Delete(previous);
+                        File.Move(path, previous);
+                    }
+                    File.AppendAllText(path, line, Encoding.UTF8);
+                }
+                catch
+                {
+                    // Logging must never break the program.
+                }
+            }
+        }
+    }
+
+    /// <summary>Reads the settings file, and writes one with the defaults the first time.</summary>
+    internal static class SettingsFile
+    {
+        private const string Template = @"# MX Keys Always Lit - settings
+# Lines that start with # are comments. A change takes effect the next time the program
+# starts: right-click its icon near the clock, choose Exit, then start it again.
+
+# Keep the backlight on while the keyboard is plugged into its charging cable.
+# There the keyboard's own timer is 5 minutes, so one refresh every few minutes is enough,
+# and the short blink that comes with a refresh is rarely seen.
+KeepLitOnCable = yes
+
+# Seconds between two refreshes on the charging cable. Has to stay below those 5 minutes.
+PoweredIntervalSeconds = 240
+
+# Keep the backlight on while the keyboard runs on battery.
+# On battery the keyboard switches its backlight off 5 seconds after the last key press, so
+# it has to be refreshed every 4 seconds. Every refresh shows as a short blink, and a light
+# that never goes out empties the keyboard's battery much sooner.
+# The menu of the icon near the clock has a switch for this setting.
+KeepLitOnBattery = no
+
+# Seconds between two refreshes on battery, from 1 to 4.3. Anything longer lets the light go out.
+BatteryIntervalSeconds = 4
+
+# How a refresh is sent: auto, tight or careful.
+#   tight   = OFF and ON follow each other as closely as the radio link allows
+#   careful = ON is only sent once the keyboard has confirmed OFF
+#   auto    = tight over Bluetooth, careful through a USB receiver
+Mode = auto
+
+# Milliseconds between OFF and ON in the tight mode. 0 = measured on the link.
+GapMs = 0
+
+# Effect that is sent when the light is switched back on. 255 = leave it as it is, 0 = static.
+Effect = 255
+
+# Stop refreshing after this many minutes without any mouse or keyboard input on this PC,
+# and start again at the next input. 0 = never stop.
+IdlePauseMinutes = 0
+
+# yes = write every single refresh to the log file, and add ""Note a flicker in the log"" to
+# the menu. Only useful for troubleshooting.
+Verbose = no
+";
+
+        public static KeeperSettings Load(string path, Action<string> log, out bool created)
+        {
+            KeeperSettings settings = new KeeperSettings();
+            created = false;
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    string text = Template.Replace("\r\n", "\n").Replace("\n", "\r\n");
+                    File.WriteAllText(path, text, new UTF8Encoding(false));
+                    created = true;
+                    return settings;
+                }
+                foreach (string raw in File.ReadAllLines(path))
+                {
+                    string line = raw.Trim();
+                    if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                    int equals = line.IndexOf('=');
+                    if (equals <= 0) continue;
+                    string key = line.Substring(0, equals).Trim().ToLowerInvariant();
+                    string value = line.Substring(equals + 1).Trim();
+                    double number;
+                    bool isNumber = double.TryParse(value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out number);
+                    bool understood = true;
+                    switch (key)
+                    {
+                        case "keeplitoncable":
+                            settings.KeepLitOnCable = IsYes(value);
+                            break;
+                        case "keeplitonbattery":
+                            settings.KeepLitOnBattery = IsYes(value);
+                            break;
+                        case "batteryintervalseconds":
+                            if (isNumber) settings.BatteryIntervalSeconds = Clamp(number, 1, 4.3); else understood = false;
+                            break;
+                        case "poweredintervalseconds":
+                            if (isNumber) settings.PoweredIntervalSeconds = Clamp(number, 5, 3600); else understood = false;
+                            break;
+                        case "mode":
+                            string mode = value.ToLowerInvariant();
+                            if (mode == "auto" || mode == "tight" || mode == "careful") settings.Mode = mode; else understood = false;
+                            break;
+                        case "gapms":
+                            if (isNumber) settings.GapMs = Clamp(number, 0, 500); else understood = false;
+                            break;
+                        case "effect":
+                            if (isNumber) settings.Effect = (int)Clamp(number, 0, 255); else understood = false;
+                            break;
+                        case "idlepauseminutes":
+                            if (isNumber) settings.IdlePauseMinutes = (int)Clamp(number, 0, 100000); else understood = false;
+                            break;
+                        case "verbose":
+                            settings.Verbose = IsYes(value);
+                            break;
+                        default:
+                            understood = false;
+                            break;
+                    }
+                    if (!understood) log("settings: did not understand '" + line + "'");
+                }
+            }
+            catch (Exception ex)
+            {
+                log("settings: " + ex.Message + " (using the defaults)");
+            }
+            return settings;
+        }
+
+        /// <summary>Changes one value in the settings file and leaves the rest of the file as it is.</summary>
+        public static void Save(string path, string key, string value, Action<string> log)
+        {
+            try
+            {
+                List<string> lines = new List<string>();
+                if (File.Exists(path)) lines.AddRange(File.ReadAllLines(path));
+                bool found = false;
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    string line = lines[i].Trim();
+                    if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                    int equals = line.IndexOf('=');
+                    if (equals <= 0) continue;
+                    if (!string.Equals(line.Substring(0, equals).Trim(), key, StringComparison.OrdinalIgnoreCase)) continue;
+                    lines[i] = key + " = " + value;
+                    found = true;
+                }
+                if (!found) lines.Add(key + " = " + value);
+                File.WriteAllLines(path, lines.ToArray(), new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                log("settings: could not save " + key + ": " + ex.Message);
+            }
+        }
+
+        private static bool IsYes(string value)
+        {
+            string v = value.ToLowerInvariant();
+            return v == "yes" || v == "true" || v == "1" || v == "on";
+        }
+
+        private static double Clamp(double value, double low, double high)
+        {
+            return value < low ? low : (value > high ? high : value);
+        }
+    }
+
+    /// <summary>A window that is never shown. It hears Windows announce that devices came or went.</summary>
+    internal sealed class DeviceWatcher : Form
+    {
+        private const int WM_DEVICECHANGE = 0x0219;
+        private const long DBT_DEVNODES_CHANGED = 0x0007;
+
+        public event EventHandler DevicesChanged;
+
+        public DeviceWatcher()
+        {
+            ShowInTaskbar = false;
+            FormBorderStyle = FormBorderStyle.FixedToolWindow;
+            StartPosition = FormStartPosition.Manual;
+            Location = new Point(-32000, -32000);
+            Size = new Size(1, 1);
+            CreateHandle();
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            base.SetVisibleCore(false);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_DEVICECHANGE && m.WParam.ToInt64() == DBT_DEVNODES_CHANGED)
+            {
+                EventHandler handler = DevicesChanged;
+                if (handler != null) handler(this, EventArgs.Empty);
+            }
+            base.WndProc(ref m);
+        }
+    }
+
+    internal sealed class TrayApp : ApplicationContext
+    {
+        private readonly FileLog log;
+        private readonly KeeperSettings settings;
+        private readonly Keeper keeper;
+        private readonly NotifyIcon tray;
+        private readonly ContextMenuStrip menu;
+        private readonly ToolStripMenuItem statusItem;
+        private readonly ToolStripMenuItem batteryItem;
+        private readonly ToolStripMenuItem pauseItem;
+        private readonly ToolStripMenuItem autostartItem;
+        private readonly System.Windows.Forms.Timer statusTimer;
+        private readonly System.Windows.Forms.Timer rescanTimer;
+        private readonly DeviceWatcher watcher;
+        private readonly Icon iconOn;
+        private readonly Icon iconOff;
+        private readonly string settingsPath;
+        private readonly EventWaitHandle quitEvent;
+        private readonly RegisteredWaitHandle quitWait;
+        private bool closing;
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DestroyIcon(IntPtr handle);
+
+        public TrayApp(FileLog log)
+        {
+            this.log = log;
+            string folder = AppDomain.CurrentDomain.BaseDirectory;
+            settingsPath = Path.Combine(folder, Program.FileName + ".ini");
+            bool firstRun;
+            settings = SettingsFile.Load(settingsPath, log.Write, out firstRun);
+            keeper = new Keeper(settings, log.Write);
+
+            iconOn = MakeIcon(true);
+            iconOff = MakeIcon(false);
+
+            statusItem = new ToolStripMenuItem("Starting...");
+            statusItem.Enabled = false;
+            batteryItem = new ToolStripMenuItem("Keep lit on battery too (blinks every few seconds)");
+            batteryItem.CheckOnClick = true;
+            batteryItem.Checked = settings.KeepLitOnBattery;
+            batteryItem.Click += delegate { SetKeepLitOnBattery(batteryItem.Checked); };
+            pauseItem = new ToolStripMenuItem("Pause");
+            pauseItem.CheckOnClick = true;
+            pauseItem.Click += delegate { keeper.Paused = pauseItem.Checked; UpdateStatus(); };
+            autostartItem = new ToolStripMenuItem("Start with Windows");
+            autostartItem.Click += delegate { Program.SetAutostart(!Program.IsAutostart()); };
+            ToolStripMenuItem settingsItem = new ToolStripMenuItem("Open settings");
+            settingsItem.Click += delegate { OpenInNotepad(settingsPath); };
+            ToolStripMenuItem logItem = new ToolStripMenuItem("Open log");
+            logItem.Click += delegate { OpenInNotepad(log.FilePath); };
+            ToolStripMenuItem exitItem = new ToolStripMenuItem("Exit");
+            exitItem.Click += delegate { Shutdown(); };
+
+            menu = new ContextMenuStrip();
+            menu.Items.AddRange(new ToolStripItem[]
+            {
+                statusItem, new ToolStripSeparator(), batteryItem, pauseItem, autostartItem, new ToolStripSeparator()
+            });
+            if (settings.Verbose)
+            {
+                // For troubleshooting: the note lands between the refreshes it belongs to.
+                ToolStripMenuItem noteItem = new ToolStripMenuItem("Note a flicker in the log");
+                noteItem.Click += delegate { log.Write("NOTE FROM THE USER: the light flickered just now"); };
+                menu.Items.Add(noteItem);
+            }
+            menu.Items.AddRange(new ToolStripItem[] { settingsItem, logItem, new ToolStripSeparator(), exitItem });
+            menu.Opening += delegate { autostartItem.Checked = Program.IsAutostart(); UpdateStatus(); };
+
+            tray = new NotifyIcon();
+            tray.Icon = iconOff;
+            tray.Text = Program.AppName;
+            tray.ContextMenuStrip = menu;
+            tray.Visible = true;
+
+            // Devices that come and go arrive in bursts: wait for the burst to end, then look once.
+            watcher = new DeviceWatcher();
+            rescanTimer = new System.Windows.Forms.Timer();
+            rescanTimer.Interval = 400;
+            rescanTimer.Tick += delegate { rescanTimer.Stop(); keeper.RescanSoon(); };
+            watcher.DevicesChanged += delegate { rescanTimer.Stop(); rescanTimer.Start(); };
+
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            SystemEvents.SessionEnding += OnSessionEnding;
+
+            // "MxKeysAlwaysLit.exe --quit" sets this event to end the running copy cleanly.
+            quitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.QuitEventName);
+            quitWait = ThreadPool.RegisterWaitForSingleObject(quitEvent, OnQuitRequested, null, Timeout.Infinite, true);
+
+            statusTimer = new System.Windows.Forms.Timer();
+            statusTimer.Interval = 2000;
+            statusTimer.Tick += delegate { UpdateStatus(); };
+
+            keeper.Start();
+            statusTimer.Start();
+            if (firstRun)
+            {
+                tray.ShowBalloonTip(10000, Program.AppName,
+                    "Running. Plugged into its charging cable, the keyboard now stays lit. "
+                    + "On battery it is left alone unless you switch that on: right-click this icon.", ToolTipIcon.Info);
+            }
+        }
+
+        private void SetKeepLitOnBattery(bool on)
+        {
+            settings.KeepLitOnBattery = on;
+            SettingsFile.Save(settingsPath, "KeepLitOnBattery", on ? "yes" : "no", log.Write);
+            log.Write("keep lit on battery: " + (on ? "yes" : "no"));
+            keeper.SettingsChanged();
+            UpdateStatus();
+        }
+
+        private void OnQuitRequested(object state, bool timedOut)
+        {
+            try { watcher.BeginInvoke(new MethodInvoker(Shutdown)); } catch { }
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume) keeper.RescanSoon();
+        }
+
+        private void OnSessionEnding(object sender, SessionEndingEventArgs e)
+        {
+            Shutdown();
+        }
+
+        private static void OpenInNotepad(string path)
+        {
+            try { Process.Start("notepad.exe", "\"" + path + "\""); } catch { }
+        }
+
+        private void UpdateStatus()
+        {
+            if (closing) return;
+            KeyboardStatus[] keyboards = keeper.GetStatus();
+            bool lit = false;
+            string text;
+            string tip;
+            if (keeper.Paused)
+            {
+                text = "Paused";
+                tip = Program.AppName + ": paused";
+            }
+            else if (keeper.IdlePaused)
+            {
+                text = "Paused: nobody at the PC";
+                tip = Program.AppName + ": paused, nobody at the PC";
+            }
+            else if (keyboards.Length == 0)
+            {
+                text = "No backlit keyboard connected";
+                tip = Program.AppName + ": no keyboard connected";
+            }
+            else
+            {
+                KeyboardStatus k = keyboards[0];
+                foreach (KeyboardStatus other in keyboards)
+                {
+                    if (other.Refreshing) { k = other; break; }     // show one that is being kept lit, if there is one
+                }
+                string source = !k.PowerKnown ? "connected" : (k.ExternalPower ? "on the cable" : "on battery");
+                if (k.Refreshing)
+                {
+                    lit = true;
+                    text = k.Name + ": kept lit, " + source + ", refreshed every " + Every(k.IntervalSeconds);
+                    tip = k.Name + ": backlight kept on";
+                }
+                else
+                {
+                    text = k.Name + ": " + source + ", light left to the keyboard";
+                    tip = k.Name + ": " + source + ", not kept lit";
+                }
+                if (keyboards.Length > 1) text += " (and " + (keyboards.Length - 1) + " more)";
+            }
+            if (tip.Length > 63) tip = tip.Substring(0, 60) + "...";    // the most a tray tooltip can hold
+            if (statusItem.Text != text) statusItem.Text = text;
+            if (pauseItem.Checked != keeper.Paused) pauseItem.Checked = keeper.Paused;
+            if (batteryItem.Checked != settings.KeepLitOnBattery) batteryItem.Checked = settings.KeepLitOnBattery;
+            Icon wanted = lit ? iconOn : iconOff;
+            if (!object.ReferenceEquals(tray.Icon, wanted)) tray.Icon = wanted;
+            if (tray.Text != tip) tray.Text = tip;
+        }
+
+        private static string Every(double seconds)
+        {
+            if (seconds < 90) return seconds.ToString("0.#", CultureInfo.InvariantCulture) + " s";
+            return (seconds / 60.0).ToString("0.#", CultureInfo.InvariantCulture) + " min";
+        }
+
+        private void Shutdown()
+        {
+            if (closing) return;
+            closing = true;
+            try { statusTimer.Stop(); rescanTimer.Stop(); } catch { }
+            try { tray.Visible = false; } catch { }
+            try
+            {
+                SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+                SystemEvents.SessionEnding -= OnSessionEnding;
+            }
+            catch { }
+            keeper.Stop();      // leaves the backlight enabled
+            ExitThread();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { quitWait.Unregister(null); } catch { }
+                try { quitEvent.Close(); } catch { }
+                try { statusTimer.Dispose(); rescanTimer.Dispose(); } catch { }
+                try { tray.Dispose(); menu.Dispose(); watcher.Dispose(); } catch { }
+                try { iconOn.Dispose(); iconOff.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
+        }
+
+        // A key cap with the letter A. Yellow rim and letter while a keyboard is kept lit, grey otherwise.
+        private static Icon MakeIcon(bool lit)
+        {
+            using (Bitmap bitmap = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bitmap))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    Color body = Color.FromArgb(255, 52, 56, 64);
+                    Color light = lit ? Color.FromArgb(255, 255, 208, 80) : Color.FromArgb(255, 165, 168, 174);
+                    using (GraphicsPath cap = RoundedBox(3f, 4f, 26f, 24f, 6f))
+                    {
+                        if (lit)
+                        {
+                            using (Pen halo = new Pen(Color.FromArgb(110, light), 5f)) g.DrawPath(halo, cap);
+                        }
+                        using (SolidBrush fill = new SolidBrush(body)) g.FillPath(fill, cap);
+                        using (Pen rim = new Pen(light, 2f)) g.DrawPath(rim, cap);
+                    }
+                    using (Pen stroke = new Pen(light, 3f))
+                    {
+                        stroke.StartCap = LineCap.Round;
+                        stroke.EndCap = LineCap.Round;
+                        g.DrawLine(stroke, 10.5f, 22f, 16f, 10f);
+                        g.DrawLine(stroke, 16f, 10f, 21.5f, 22f);
+                        g.DrawLine(stroke, 12.5f, 18f, 19.5f, 18f);
+                    }
+                }
+                IntPtr handle = bitmap.GetHicon();
+                try
+                {
+                    using (Icon borrowed = Icon.FromHandle(handle))
+                    {
+                        return (Icon)borrowed.Clone();   // a copy that owns its own handle
+                    }
+                }
+                finally
+                {
+                    DestroyIcon(handle);
+                }
+            }
+        }
+
+        private static GraphicsPath RoundedBox(float x, float y, float width, float height, float radius)
+        {
+            float d = radius * 2f;
+            GraphicsPath path = new GraphicsPath();
+            path.AddArc(x, y, d, d, 180, 90);
+            path.AddArc(x + width - d, y, d, d, 270, 90);
+            path.AddArc(x + width - d, y + height - d, d, d, 0, 90);
+            path.AddArc(x, y + height - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    internal static class Program
+    {
+        public const string AppName = "MX Keys Always Lit";
+        public const string FileName = "MxKeysAlwaysLit";
+        public const string QuitEventName = @"Local\MxKeysAlwaysLit.Quit";
+        private const string RunningName = @"Local\MxKeysAlwaysLit.Running";
+        private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+        // MxKeysAlwaysLit.exe                  run in the tray (does nothing if it is already running)
+        // MxKeysAlwaysLit.exe --quit           end the running copy and wait until it is gone
+        // MxKeysAlwaysLit.exe --autostart on   start with Windows (off: no longer)
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            string command = args.Length > 0 ? args[0].Trim().ToLowerInvariant() : "";
+            if (command == "--quit") return Quit() ? 0 : 1;
+            if (command == "--autostart")
+            {
+                string value = args.Length > 1 ? args[1].Trim().ToLowerInvariant() : "";
+                if (value != "on" && value != "off") return 2;
+                return SetAutostart(value == "on") ? 0 : 1;
+            }
+            if (command.Length > 0) return 2;
+
+            bool first;
+            using (Mutex running = new Mutex(true, RunningName, out first))
+            {
+                if (!first) return 0;
+                FileLog log = new FileLog(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, FileName + ".log"));
+                try
+                {
+                    log.Write("---- " + AppName + " " + Assembly.GetExecutingAssembly().GetName().Version.ToString(3) + " started");
+                    Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e) { log.Write("error: " + e.Exception); };
+                    AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e) { log.Write("fatal error: " + e.ExceptionObject); };
+                    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    using (TrayApp app = new TrayApp(log))
+                    {
+                        Application.Run(app);
+                    }
+                    log.Write("---- stopped");
+                }
+                catch (Exception ex)
+                {
+                    log.Write("fatal error: " + ex);
+                    return 1;
+                }
+                finally
+                {
+                    running.ReleaseMutex();
+                }
+            }
+            return 0;
+        }
+
+        private static bool Quit()
+        {
+            EventWaitHandle quit;
+            try
+            {
+                quit = EventWaitHandle.OpenExisting(QuitEventName);
+            }
+            catch (WaitHandleCannotBeOpenedException)
+            {
+                return true;    // it is not running
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+            using (quit)
+            {
+                quit.Set();
+            }
+            for (int i = 0; i < 150; i++)
+            {
+                bool gone;
+                using (new Mutex(false, RunningName, out gone))
+                {
+                    if (gone) return true;
+                }
+                Thread.Sleep(100);
+            }
+            return false;
+        }
+
+        public static bool SetAutostart(bool on)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (key == null) return false;
+                    if (on) key.SetValue(FileName, "\"" + Application.ExecutablePath + "\"");
+                    else key.DeleteValue(FileName, false);
+                }
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        public static bool IsAutostart()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey))
+                {
+                    string value = key == null ? null : key.GetValue(FileName) as string;
+                    return value != null
+                        && string.Equals(value.Trim().Trim('"'), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+    }
+}

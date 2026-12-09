@@ -1,0 +1,4 @@
+# Everything the program builds or writes lives in bin\: the exe, its settings and its log.
+bin/
+*.log
+*.log.1
