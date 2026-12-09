@@ -1,5 +1,6 @@
-// The keep-alive engine: finds backlit keyboards, restarts their backlight timer on a schedule,
-// and recovers when a keyboard goes away, comes back, or moves between battery and cable power.
+// The keep-alive engine: finds backlit keyboards and keeps their light on, either by restarting the
+// backlight timer on a schedule or, where the keyboard has it, by holding the light with the factory
+// light test. Recovers when a keyboard goes away, comes back, or moves between battery and cable power.
 // Written in C# 5 so that the compiler that ships with Windows can build it.
 using System;
 using System.Collections.Generic;
@@ -32,8 +33,23 @@ namespace MxBacklight
         /// <summary>Effect byte sent with ON. 255 = leave unchanged, 0 = static.</summary>
         public int Effect = 0xFF;
 
+        /// <summary>
+        /// Hold the light on with the keyboard's factory light test instead of refreshing it: no blink,
+        /// one fixed brightness. Used on keyboards that have that test; the others are refreshed.
+        /// </summary>
+        public volatile bool SteadyLight = false;
+
+        /// <summary>Seconds between two repeats of the hold command. A light the keyboard switched off is back within this time.</summary>
+        public double SteadyRepeatSeconds = 1.0;
+
         /// <summary>Stop refreshing after this many minutes without input on this PC. 0 = never stop.</summary>
         public int IdlePauseMinutes = 0;
+
+        /// <summary>Let the light go while Windows is locked, and take it back at the unlock.</summary>
+        public bool PauseWhenLocked = true;
+
+        /// <summary>Let the light go while the display of the PC is off, and take it back when it comes on.</summary>
+        public bool PauseWhenDisplayOff = true;
 
         /// <summary>Write every refresh to the log.</summary>
         public bool Verbose = false;
@@ -41,11 +57,15 @@ namespace MxBacklight
         public override string ToString()
         {
             return string.Format(CultureInfo.InvariantCulture,
-                "on cable {0} every {1} s, on battery {2} every {3} s, mode {4}, gap {5} ms, effect {6}, idle pause {7} min",
+                "on cable {0} every {1} s, on battery {2} every {3} s, steady light {4} repeated every {5} s, mode {6}, gap {7} ms, effect {8}, idle pause {9} min, pause when locked {10}, pause when the display is off {11}",
                 KeepLitOnCable ? "yes" : "no", PoweredIntervalSeconds, KeepLitOnBattery ? "yes" : "no", BatteryIntervalSeconds,
-                Mode, GapMs, Effect, IdlePauseMinutes);
+                SteadyLight ? "yes" : "no", SteadyRepeatSeconds, Mode, GapMs, Effect, IdlePauseMinutes, PauseWhenLocked ? "yes" : "no",
+                PauseWhenDisplayOff ? "yes" : "no");
         }
     }
+
+    /// <summary>Why the engine is leaving the keyboards alone right now.</summary>
+    public enum PauseCause { None, User, Sleep, DisplayOff, Locked, Idle }
 
     /// <summary>What the engine knows about one keyboard. A copy for the user interface.</summary>
     public sealed class KeyboardStatus
@@ -55,6 +75,8 @@ namespace MxBacklight
         public bool PowerKnown;
         public bool ExternalPower;
         public bool Refreshing;         // false: the settings leave this keyboard alone on its current power source
+        public bool Holding;            // kept lit by the factory light test, not by refreshes
+        public bool BatteryLow;         // steady light gave way to a nearly empty battery
         public double IntervalSeconds;
         public bool Careful;
         public long Refreshes;
@@ -74,6 +96,7 @@ namespace MxBacklight
         private const int OffWaitMs = 700;                  // careful refresh: longest wait for the OFF confirmation
         private const double WakeLeadMs = 600;              // on battery, start this long before a refresh is due
         private const double PowerCheckRoomMs = 3000;       // a power check must not make the next refresh late
+        private const int LowBatteryPercent = 10;           // steady light stops here, see BatteryLow
 
         // Seen once on an MX Keys on battery: refreshes that arrived just as the keyboard's own 5-second
         // timer ran out made the light flicker for seconds. The cause is not proven, so as a precaution a
@@ -116,6 +139,14 @@ namespace MxBacklight
             public long TotalFailures;
             public double LastOffWarningAt = -1e12;
             public DateTime LastOk = DateTime.MinValue;
+
+            public bool SteadyChecked;      // asked this keyboard whether it has the factory light test
+            public bool SteadyCapable;      // it has, and the test can switch the backlight
+            public bool Holding;            // the light is on through the light test right now
+            public long HoldCommands;       // light test commands the keyboard confirmed
+            public int ReleaseFailures;     // tries in a row to end the light test that the keyboard did not confirm
+            public double NextReleaseAt;    // when the next such try may be made
+            public int BatteryPercent;      // 0 = not known
         }
 
         // One HID++ interface: a receiver, or one Bluetooth device.
@@ -141,6 +172,11 @@ namespace MxBacklight
         private readonly Action<string> log;
         private readonly List<Port> ports = new List<Port>();
         private readonly Dictionary<string, double> ignored = new Dictionary<string, double>();
+
+        // Keyboards that were sent a light test command and have not confirmed its end since. An entry
+        // outlives the slot and the link, so that a keyboard that went away with its light test on
+        // has it ended when it is seen again.
+        private readonly HashSet<string> testOpen = new HashSet<string>();
         private readonly AutoResetEvent wake = new AutoResetEvent(false);
         private readonly object statusLock = new object();
         private KeyboardStatus[] status = new KeyboardStatus[0];
@@ -150,6 +186,11 @@ namespace MxBacklight
         private volatile bool reconsider;
         private volatile bool paused;
         private volatile bool idle;
+        private volatile bool locked;
+        private volatile bool displayOff;
+        private volatile bool asleep;
+        private int asleepSince;        // Environment.TickCount when the PC announced its sleep
+        private readonly ManualResetEvent released = new ManualResetEvent(false);
         private bool wasPaused;
         private double nextStatsAt;
 
@@ -169,7 +210,7 @@ namespace MxBacklight
             thread.Start();
         }
 
-        /// <summary>Stops refreshing and leaves every keyboard with its backlight enabled.</summary>
+        /// <summary>Stops, and leaves every keyboard with its backlight enabled and its light test ended.</summary>
         public void Stop()
         {
             Thread t = thread;
@@ -187,8 +228,60 @@ namespace MxBacklight
             set { paused = value; wake.Set(); }
         }
 
-        /// <summary>Paused because nobody has touched the PC for IdlePauseMinutes.</summary>
-        public bool IdlePaused { get { return idle; } }
+        /// <summary>Why the keyboards are left alone right now. None while the engine is at work.</summary>
+        public PauseCause Cause
+        {
+            get
+            {
+                if (paused) return PauseCause.User;
+                if (asleep) return PauseCause.Sleep;
+                if (displayOff && settings.PauseWhenDisplayOff) return PauseCause.DisplayOff;
+                if (locked && settings.PauseWhenLocked) return PauseCause.Locked;
+                if (idle) return PauseCause.Idle;
+                return PauseCause.None;
+            }
+        }
+
+        /// <summary>
+        /// Windows is locked. With PauseWhenLocked the light is let go until the unlock: a key press
+        /// still lights the keyboard the usual way.
+        /// </summary>
+        public bool Locked
+        {
+            get { return locked; }
+            set { locked = value; wake.Set(); }
+        }
+
+        /// <summary>
+        /// The display of the PC is off: nobody is looking, and a PC with modern standby is about to
+        /// sleep. With PauseWhenDisplayOff the light is let go until the display comes back on.
+        /// </summary>
+        public bool DisplayOff
+        {
+            get { return displayOff; }
+            set { displayOff = value; wake.Set(); }
+        }
+
+        /// <summary>
+        /// Call when the PC is about to sleep. Ends the light test, so that the keyboard does not stay
+        /// lit next to a sleeping PC, and waits up to waitMs for the keyboard to confirm.
+        /// </summary>
+        public void Sleep(int waitMs)
+        {
+            if (thread == null) return;
+            released.Reset();
+            asleepSince = Environment.TickCount;
+            asleep = true;
+            wake.Set();
+            released.WaitOne(waitMs);
+        }
+
+        /// <summary>Call when the PC wakes up.</summary>
+        public void WakeUp()
+        {
+            asleep = false;
+            RescanSoon();
+        }
 
         /// <summary>Call when devices were plugged in or removed, or when the PC wakes up.</summary>
         public void RescanSoon()
@@ -232,6 +325,15 @@ namespace MxBacklight
             return idleMs >= (uint)settings.IdlePauseMinutes * 60000u;
         }
 
+        // True when somebody used the PC after the given tick count. Tick counts wrap around, hence the unchecked math.
+        private static bool InputAfter(int tick)
+        {
+            LASTINPUTINFO info = new LASTINPUTINFO();
+            info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+            if (!GetLastInputInfo(ref info)) return false;
+            return unchecked((int)info.dwTime - tick) > 0;
+        }
+
         private void Run()
         {
             Log("engine started: " + settings);
@@ -268,19 +370,28 @@ namespace MxBacklight
                         }
 
                         idle = IdleTooLong();
-                        bool pausedNow = paused || idle;
+                        if (asleep && InputAfter(unchecked(asleepSince + 5000)))
+                        {
+                            // The sleep was called off, or its wake-up call got lost: somebody is using the PC.
+                            asleep = false;
+                            Log("the PC is in use again");
+                        }
+                        PauseCause cause = Cause;
+                        bool pausedNow = cause != PauseCause.None;
                         if (pausedNow != wasPaused)
                         {
                             wasPaused = pausedNow;
-                            Log(pausedNow ? (paused ? "paused" : "paused: no input on this PC") : "resumed");
-                            if (!pausedNow)
+                            Log(pausedNow ? PauseText(cause) : "resumed");
+                            foreach (Port p in ports)
                             {
-                                foreach (Port p in ports)
+                                foreach (Slot s in p.Slots)
                                 {
-                                    foreach (Slot s in p.Slots) s.NextPulseAt = 0;
+                                    if (pausedNow) Release(p, s, "paused");
+                                    else s.NextPulseAt = 0;
                                 }
                             }
                         }
+                        if (asleep) released.Set();
 
                         foreach (Port p in ports.ToArray())
                         {
@@ -299,13 +410,32 @@ namespace MxBacklight
                                 {
                                     if (now >= s.NextProbeAt && !RefreshDueWithin(1200)) ProbeSlot(p, s);
                                 }
-                                else if (!pausedNow)
+                                else if (pausedNow)
+                                {
+                                    // A light test whose end the keyboard has not confirmed must not stay on through the pause.
+                                    if (NeedsRelease(p, s)) Release(p, s, "paused");
+                                }
+                                else
                                 {
                                     // The power source decides whether and how often to refresh: ask it first.
                                     if (!s.PowerKnown && now >= s.NextPowerCheckAt) CheckPower(p, s);
                                     if (s.Target == null || p.Link.Broken) continue;
+                                    bool wanted = Wanted(s);
+                                    if (NeedsRelease(p, s) && !HoldWanted(s))
+                                    {
+                                        Release(p, s, BatteryLow(s) ? "the battery is low"
+                                            : (!wanted ? "this power source is left to the keyboard"
+                                            : (settings.SteadyLight ? "this keyboard is refreshed instead" : "steady light was switched off")));
+                                        // Not confirmed yet: nothing else is sent to this keyboard until it is.
+                                        if (s.Target == null || p.Link.Broken || NeedsRelease(p, s)) continue;
+                                    }
                                     now = HidppLink.NowMs;
-                                    if (Wanted(s) && now >= s.NextPulseAt) Refresh(p, s);
+                                    if (wanted && now >= s.NextPulseAt)
+                                    {
+                                        int steady = SteadyChoice(p, s);
+                                        if (steady > 0) Hold(p, s);
+                                        else if (steady == 0) Refresh(p, s);
+                                    }
                                     else if (PowerCheckDue(s, now)) CheckPower(p, s);
                                 }
                             }
@@ -333,7 +463,7 @@ namespace MxBacklight
         private int NextWaitMs(double nextScan)
         {
             double due = Math.Min(nextScan, nextStatsAt);
-            bool pausedNow = paused || idle;
+            bool pausedNow = PausedNow();
             foreach (Port p in ports)
             {
                 foreach (Slot s in p.Slots)
@@ -342,6 +472,7 @@ namespace MxBacklight
                     else if (!pausedNow)
                     {
                         if (!Wanted(s)) due = Math.Min(due, s.NextPowerCheckAt);
+                        else if (s.Holding) due = Math.Min(due, s.NextPulseAt);     // a hold asks for the power source itself
                         else if (s.NextPowerCheckAt < s.NextPulseAt - PowerCheckRoomMs) due = Math.Min(due, s.NextPowerCheckAt);
                         else due = Math.Min(due, s.NextPulseAt);
                     }
@@ -353,15 +484,33 @@ namespace MxBacklight
             return (int)wait;
         }
 
+        private bool PausedNow()
+        {
+            return Cause != PauseCause.None;
+        }
+
+        private static string PauseText(PauseCause cause)
+        {
+            switch (cause)
+            {
+                case PauseCause.Sleep: return "paused: the PC is going to sleep";
+                case PauseCause.DisplayOff: return "paused: the display is off";
+                case PauseCause.Locked: return "paused: Windows is locked";
+                case PauseCause.Idle: return "paused: no input on this PC";
+                default: return "paused";
+            }
+        }
+
         private bool RefreshDueWithin(double ms)
         {
-            if (paused || idle) return false;
+            if (PausedNow()) return false;
             double limit = HidppLink.NowMs + ms;
             foreach (Port p in ports)
             {
                 foreach (Slot s in p.Slots)
                 {
-                    if (s.Target != null && Wanted(s) && s.NextPulseAt <= limit) return true;
+                    // A hold that is a moment late does no harm: only a refresh has to be on time.
+                    if (s.Target != null && !s.Holding && Wanted(s) && s.NextPulseAt <= limit) return true;
                 }
             }
             return false;
@@ -487,6 +636,12 @@ namespace MxBacklight
                 s.NotRestarted = 0;
                 s.ContactFailures = 0;
                 s.LastOnAt = -1;
+                s.SteadyChecked = false;
+                s.SteadyCapable = false;
+                s.Holding = false;
+                s.ReleaseFailures = 0;
+                s.NextReleaseAt = 0;
+                s.BatteryPercent = 0;
                 s.NextPowerCheckAt = 0;             // first find out whether it is on the cable
                 s.NextPulseAt = 0;                  // then refresh right away, if that power source is to be kept lit
                 Log(string.Format(CultureInfo.InvariantCulture,
@@ -550,6 +705,9 @@ namespace MxBacklight
         private void Forget(Slot s)
         {
             s.Target = null;
+            s.Holding = false;
+            s.SteadyChecked = false;
+            s.SteadyCapable = false;
             s.State = SlotState.Offline;
             s.OfflineSince = HidppLink.NowMs;
             s.NextProbeAt = HidppLink.NowMs + 1000;
@@ -565,7 +723,16 @@ namespace MxBacklight
         // Whether this keyboard is to be kept lit right now. One that cannot tell its power source counts as on battery.
         private bool Wanted(Slot s)
         {
+            if (BatteryLow(s)) return false;
             return OnCable(s) ? settings.KeepLitOnCable : settings.KeepLitOnBattery;
+        }
+
+        // A keyboard switches its backlight off by itself when its battery is nearly empty. The light
+        // test is not part of that, so the engine lets go in time: typing matters more than light.
+        private bool BatteryLow(Slot s)
+        {
+            return settings.SteadyLight && s.SteadyCapable && !OnCable(s)
+                && s.BatteryPercent > 0 && s.BatteryPercent <= LowBatteryPercent;
         }
 
         private double IntervalMs(Slot s)
@@ -581,10 +748,170 @@ namespace MxBacklight
             return !Wanted(s) || s.NextPulseAt - now > PowerCheckRoomMs;
         }
 
+        // Whether this keyboard is to be held lit with the factory light test right now.
+        private bool HoldWanted(Slot s)
+        {
+            return Wanted(s) && settings.SteadyLight && (s.SteadyCapable || !s.SteadyChecked);
+        }
+
         private string Plan(Slot s)
         {
+            if (BatteryLow(s)) return "battery low, leaving the backlight to the keyboard";
             if (!Wanted(s)) return "leaving the backlight to the keyboard";
+            if (HoldWanted(s)) return "holding the light on";
             return string.Format(CultureInfo.InvariantCulture, "refreshing every {0:0.#} s", IntervalMs(s) / 1000.0);
+        }
+
+        // ---- steady light: holding the light with the factory light test -------------------
+
+        // 1 = hold the light with the factory light test, 0 = refresh as usual, -1 = not now, ask again
+        private int SteadyChoice(Port p, Slot s)
+        {
+            if (!settings.SteadyLight) return 0;
+            if (!s.SteadyChecked)
+            {
+                string why;
+                testOpen.Add(Key(p, s));        // looking for the test already switches the hidden features on
+                int found = s.Target.FindLightTest(out why);
+                if (found < 0)
+                {
+                    Trouble(p, s, "no answer about the factory light test", HidppLink.ErrTimeout);
+                    return -1;
+                }
+                if (found == 0) testOpen.Remove(Key(p, s));
+                s.SteadyChecked = true;
+                s.SteadyCapable = found == 1;
+                Log(Label(s) + (s.SteadyCapable
+                    ? ": has the factory light test, so its light can be held steadily"
+                    : ": steady light is not possible (" + why + "), refreshing instead"));
+            }
+            if (!s.SteadyCapable) return 0;
+            return BatteryLow(s) ? -1 : 1;      // battery low: the next round finds this keyboard not wanted
+        }
+
+        // Keeps the light on through the factory light test. The first command switches the light on.
+        // Each repeat changes nothing while the light is on, and brings it back if the keyboard has
+        // switched it off, which it does once when its own timer was running as the hold began.
+        private void Hold(Port p, Slot s)
+        {
+            BacklightTarget t = s.Target;
+            int error;
+            if (!s.Holding)
+            {
+                // A refresh that was cut short may have left the backlight disabled. The light test does
+                // not need it, but the keyboard should be its usual self once the hold ends.
+                byte[] config = t.GetConfig(700, 2, out error);
+                if (config == null || config.Length < 3)
+                {
+                    Trouble(p, s, "no answer", error);
+                    return;
+                }
+                s.Config = config;
+                if (config[0] == 0 && t.SetConfig(BacklightTarget.BuildSet(config, true, 0xFF), out error))
+                {
+                    Log(Label(s) + ": the backlight was switched off, switched it back on");
+                }
+            }
+            testOpen.Add(Key(p, s));
+            if (!t.LightTestHold(out error))
+            {
+                if (BacklightTarget.Refused(error))
+                {
+                    // The keyboard answered, with a refusal. Asking again would not change that.
+                    // The main loop ends what was switched on and refreshes this keyboard from now on.
+                    Log(string.Format(CultureInfo.InvariantCulture,
+                        "{0}: the keyboard refused the light test command (error {1}), refreshing instead", Label(s), error));
+                    s.SteadyCapable = false;
+                    s.Holding = false;
+                    s.NextPulseAt = 0;
+                    PublishStatus();
+                    return;
+                }
+                Trouble(p, s, "the keyboard did not confirm the light test command", error);
+                return;
+            }
+            double now = HidppLink.NowMs;
+            s.Failures = 0;
+            s.HoldCommands++;
+            s.LastOk = DateTime.Now;
+            if (!s.Holding)
+            {
+                s.Holding = true;
+                Log(Label(s) + ": holding the light on with the factory light test");
+                PublishStatus();
+            }
+            else if (settings.Verbose && s.HoldCommands % 300 == 0)
+            {
+                Log(string.Format(CultureInfo.InvariantCulture, "{0}: still holding the light, {1} commands confirmed", Label(s), s.HoldCommands));
+            }
+            s.NextPulseAt = now + settings.SteadyRepeatSeconds * 1000.0;
+            if (now >= s.NextPowerCheckAt) CheckPower(p, s);
+        }
+
+        private static string Key(Port p, Slot s)
+        {
+            return p.Interface + "#" + s.Device.ToString(CultureInfo.InvariantCulture);
+        }
+
+        // True while this keyboard has, or may have, something of the light test switched on.
+        private bool NeedsRelease(Port p, Slot s)
+        {
+            return s.Target != null && (s.Holding || s.Target.LightTestArmed || testOpen.Contains(Key(p, s)));
+        }
+
+        // Ends the light test on this keyboard, which hands the backlight back to it. A light must not
+        // stay on because an answer got lost, so only the keyboard's confirmation counts: until then
+        // the main loop calls this again, and a keyboard that went away is asked when it is back.
+        private void Release(Port p, Slot s, string why)
+        {
+            BacklightTarget t = s.Target;
+            if (t == null || !NeedsRelease(p, s)) return;
+            if (s.Holding)
+            {
+                s.Holding = false;
+                PublishStatus();
+            }
+            s.NextPulseAt = 0;
+            if (p.Link.Broken || HidppLink.NowMs < s.NextReleaseAt) return;
+            int error = 0;
+            bool ended;
+            if (t.LightTestArmed)
+            {
+                ended = t.LightTestRelease(out error);
+            }
+            else
+            {
+                // Left over from before this keyboard was last lost: find its light test again to end it.
+                string ignoredWhy;
+                int found = t.FindLightTest(out ignoredWhy);
+                if (found < 0) error = HidppLink.ErrTimeout;
+                ended = found == 0 || (found > 0 && t.LightTestRelease(out error));
+            }
+            if (ended)
+            {
+                testOpen.Remove(Key(p, s));
+                s.ReleaseFailures = 0;
+                Log(error == 0 ? Label(s) + ": light test ended (" + why + ")"
+                    : string.Format(CultureInfo.InvariantCulture,
+                        "{0}: the keyboard refused to end the light test ({1}, error {2}). Switching the keyboard off and on ends it.",
+                        Label(s), why, error));
+                return;
+            }
+            s.ReleaseFailures++;
+            s.NextReleaseAt = HidppLink.NowMs + 2000;
+            if (p.Link.Broken) return;      // the main loop drops the whole link
+            if (s.ReleaseFailures == 1)
+            {
+                Log(string.Format(CultureInfo.InvariantCulture,
+                    "{0}: the keyboard did not confirm the end of the light test ({1}, error {2}), trying again. Switching the keyboard off and on also ends it.",
+                    Label(s), why, error));
+            }
+            else if (s.ReleaseFailures >= 3)
+            {
+                Log(Label(s) + " stopped answering, looking for it again. Its light test is ended as soon as it is back.");
+                Forget(s);
+                PublishStatus();
+            }
         }
 
         // Time between writing OFF and writing ON in the tight style. Over Bluetooth a command only
@@ -798,8 +1125,14 @@ namespace MxBacklight
             bool answered;
             if (t.BatteryIndex != 0)
             {
-                bool external = t.ReadExternalPower(out answered);
-                if (answered) SetPower(s, external);
+                int error;
+                byte[] battery = t.GetBattery(out error);
+                answered = battery != null && battery.Length >= 3;
+                if (answered)
+                {
+                    SetPower(s, BacklightTarget.IsExternalPower(battery[2]));
+                    SetBattery(s, BacklightTarget.BatteryPercent(t.BatteryFeature, battery[0], battery[1]));
+                }
             }
             else
             {
@@ -835,6 +1168,20 @@ namespace MxBacklight
             PublishStatus();
         }
 
+        private void SetBattery(Slot s, int percent)
+        {
+            if (percent <= 0) return;       // the keyboard does not say right now
+            bool wasLow = BatteryLow(s);
+            s.BatteryPercent = percent;
+            bool low = BatteryLow(s);
+            if (low == wasLow) return;
+            Log(string.Format(CultureInfo.InvariantCulture, low
+                ? "{0}: battery at {1} %, letting the light go until the keyboard is charged"
+                : "{0}: battery at {1} %, keeping the light on again", Label(s), percent));
+            s.NextPulseAt = 0;
+            PublishStatus();
+        }
+
         // Battery notifications of the keyboards, and "a device connected" notifications of receivers.
         private void ReadNotifications(Port p)
         {
@@ -860,6 +1207,7 @@ namespace MxBacklight
                     else if (s.Target.BatteryIndex != 0 && b[2] == (byte)s.Target.BatteryIndex && b[3] == 0x00)
                     {
                         SetPower(s, BacklightTarget.IsExternalPower(b[6]));
+                        SetBattery(s, BacklightTarget.BatteryPercent(s.Target.BatteryFeature, b[4], b[5]));
                     }
                 }
             }
@@ -874,8 +1222,8 @@ namespace MxBacklight
                 {
                     if (s.Target == null) continue;
                     Log(string.Format(CultureInfo.InvariantCulture,
-                        "{0}: {1} refreshes so far, {2} repeated, {3} postponed, {4} failed, {5} style, {6}",
-                        Label(s), s.Refreshes, s.Repeated, s.Postponed, s.TotalFailures, s.Careful ? "careful" : "tight", Plan(s)));
+                        "{0}: {1} refreshes so far, {2} repeated, {3} postponed, {4} light test commands, {5} failed, {6} style, {7}",
+                        Label(s), s.Refreshes, s.Repeated, s.Postponed, s.HoldCommands, s.TotalFailures, s.Careful ? "careful" : "tight", Plan(s)));
                 }
             }
         }
@@ -894,6 +1242,8 @@ namespace MxBacklight
                     k.PowerKnown = s.PowerKnown;
                     k.ExternalPower = s.External;
                     k.Refreshing = Wanted(s);
+                    k.Holding = s.Holding;
+                    k.BatteryLow = BatteryLow(s);
                     k.IntervalSeconds = IntervalMs(s) / 1000.0;
                     k.Careful = s.Careful;
                     k.Refreshes = s.Refreshes;
@@ -905,7 +1255,7 @@ namespace MxBacklight
             lock (statusLock) { status = list.ToArray(); }
         }
 
-        // Leaves every keyboard with its backlight enabled, then lets go of the devices.
+        // Leaves every keyboard with its backlight enabled and its light test ended, then lets go of the devices.
         private void Shutdown()
         {
             foreach (Port p in ports.ToArray())
@@ -915,6 +1265,8 @@ namespace MxBacklight
                     if (s.Target == null || p.Link.Broken) continue;
                     try
                     {
+                        s.NextReleaseAt = 0;
+                        Release(p, s, "leaving");
                         int error;
                         byte[] config = s.Target.GetConfig(700, 2, out error);
                         if (config != null && config.Length >= 3 && config[0] == 0)
@@ -931,6 +1283,11 @@ namespace MxBacklight
                 try { p.Link.Dispose(); } catch { }
             }
             ports.Clear();
+            if (testOpen.Count > 0)
+            {
+                Log("a keyboard may still have its light test on. Switching that keyboard off and on ends it.");
+                testOpen.Clear();
+            }
             lock (statusLock) { status = new KeyboardStatus[0]; }
             Log("engine stopped");
         }

@@ -1,5 +1,5 @@
 // The tray program around the keep-alive engine: an icon near the clock with the battery switch,
-// pause, "start with Windows", the settings file and the log.
+// the steady light switch, pause, "start with Windows", the settings file and the log.
 // Written in C# 5 so that the compiler that ships with Windows can build it.
 using System;
 using System.Collections.Generic;
@@ -18,8 +18,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MX Keys Always Lit")]
 [assembly: AssemblyProduct("MX Keys Always Lit")]
 [assembly: AssemblyDescription("Keeps the backlight of a Logitech MX Keys keyboard on")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace MxBacklight
 {
@@ -87,6 +87,20 @@ KeepLitOnBattery = no
 # Seconds between two refreshes on battery, from 1 to 4.3. Anything longer lets the light go out.
 BatteryIntervalSeconds = 4
 
+# Steady light: hold the backlight on with the keyboard's own factory light test instead of
+# refreshing it. There is no blink at all, on battery and on the cable. The price:
+#   - the light has one fixed, full brightness
+#   - on battery it empties the keyboard much sooner
+#   - the light test is a command that Logitech does not document. Nothing is stored in the
+#     keyboard, and switching the keyboard off and on ends the test.
+# Keyboards without that test are refreshed as described above. Tested on the original MX Keys.
+# The menu of the icon near the clock has a switch for this setting.
+SteadyLight = no
+
+# Seconds between two repeats of the steady light command, from 0.3 to 30. If the keyboard
+# switches the light off, which it does once after steady light starts, it is back within this time.
+SteadyRepeatSeconds = 1
+
 # How a refresh is sent: auto, tight or careful.
 #   tight   = OFF and ON follow each other as closely as the radio link allows
 #   careful = ON is only sent once the keyboard has confirmed OFF
@@ -102,6 +116,14 @@ Effect = 255
 # Stop refreshing after this many minutes without any mouse or keyboard input on this PC,
 # and start again at the next input. 0 = never stop.
 IdlePauseMinutes = 0
+
+# Let the light go while Windows is locked, and take it back at the unlock. A key press still
+# lights the keyboard the usual way.
+PauseWhenLocked = yes
+
+# The same while the display of this PC is off, which is also what a laptop does first when it
+# goes to sleep.
+PauseWhenDisplayOff = yes
 
 # yes = write every single refresh to the log file, and add ""Note a flicker in the log"" to
 # the menu. Only useful for troubleshooting.
@@ -155,6 +177,18 @@ Verbose = no
                             break;
                         case "effect":
                             if (isNumber) settings.Effect = (int)Clamp(number, 0, 255); else understood = false;
+                            break;
+                        case "steadylight":
+                            settings.SteadyLight = IsYes(value);
+                            break;
+                        case "steadyrepeatseconds":
+                            if (isNumber) settings.SteadyRepeatSeconds = Clamp(number, 0.3, 30); else understood = false;
+                            break;
+                        case "pausewhenlocked":
+                            settings.PauseWhenLocked = IsYes(value);
+                            break;
+                        case "pausewhendisplayoff":
+                            settings.PauseWhenDisplayOff = IsYes(value);
                             break;
                         case "idlepauseminutes":
                             if (isNumber) settings.IdlePauseMinutes = (int)Clamp(number, 0, 100000); else understood = false;
@@ -215,13 +249,33 @@ Verbose = no
         }
     }
 
-    /// <summary>A window that is never shown. It hears Windows announce that devices came or went.</summary>
+    /// <summary>
+    /// A window that is never shown. It hears Windows announce that devices came or went, and that
+    /// the display was switched off or on.
+    /// </summary>
     internal sealed class DeviceWatcher : Form
     {
         private const int WM_DEVICECHANGE = 0x0219;
         private const long DBT_DEVNODES_CHANGED = 0x0007;
+        private const int WM_POWERBROADCAST = 0x0218;
+        private const long PBT_POWERSETTINGCHANGE = 0x8013;
+
+        // GUID_CONSOLE_DISPLAY_STATE: 0 = the display is off, 1 = on, 2 = dimmed.
+        private static readonly Guid ConsoleDisplayState = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr RegisterPowerSettingNotification(IntPtr recipient, ref Guid setting, int flags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
+
+        private IntPtr displayNotification = IntPtr.Zero;
 
         public event EventHandler DevicesChanged;
+
+        /// <summary>The display was switched on (true) or off (false). Also raised once at the start.</summary>
+        public event Action<bool> DisplayChanged;
 
         public DeviceWatcher()
         {
@@ -231,6 +285,28 @@ Verbose = no
             Location = new Point(-32000, -32000);
             Size = new Size(1, 1);
             CreateHandle();
+        }
+
+        /// <summary>Asks Windows to tell this window about the display. Call once the events are subscribed.</summary>
+        public void WatchDisplay()
+        {
+            if (displayNotification != IntPtr.Zero) return;
+            try
+            {
+                Guid setting = ConsoleDisplayState;
+                displayNotification = RegisterPowerSettingNotification(Handle, ref setting, 0);
+            }
+            catch { }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (displayNotification != IntPtr.Zero)
+            {
+                try { UnregisterPowerSettingNotification(displayNotification); } catch { }
+                displayNotification = IntPtr.Zero;
+            }
+            base.Dispose(disposing);
         }
 
         protected override void SetVisibleCore(bool value)
@@ -245,6 +321,22 @@ Verbose = no
                 EventHandler handler = DevicesChanged;
                 if (handler != null) handler(this, EventArgs.Empty);
             }
+            else if (m.Msg == WM_POWERBROADCAST && m.WParam.ToInt64() == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)
+            {
+                // POWERBROADCAST_SETTING: the setting's GUID, the length of the data, the data.
+                try
+                {
+                    Guid setting = (Guid)Marshal.PtrToStructure(m.LParam, typeof(Guid));
+                    int length = Marshal.ReadInt32(m.LParam, 16);
+                    if (setting == ConsoleDisplayState && length >= 4)
+                    {
+                        bool on = Marshal.ReadInt32(m.LParam, 20) != 0;
+                        Action<bool> handler = DisplayChanged;
+                        if (handler != null) handler(on);
+                    }
+                }
+                catch { }
+            }
             base.WndProc(ref m);
         }
     }
@@ -258,6 +350,7 @@ Verbose = no
         private readonly ContextMenuStrip menu;
         private readonly ToolStripMenuItem statusItem;
         private readonly ToolStripMenuItem batteryItem;
+        private readonly ToolStripMenuItem steadyItem;
         private readonly ToolStripMenuItem pauseItem;
         private readonly ToolStripMenuItem autostartItem;
         private readonly System.Windows.Forms.Timer statusTimer;
@@ -269,6 +362,7 @@ Verbose = no
         private readonly EventWaitHandle quitEvent;
         private readonly RegisteredWaitHandle quitWait;
         private bool closing;
+        private bool displayKnown;
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -288,10 +382,14 @@ Verbose = no
 
             statusItem = new ToolStripMenuItem("Starting...");
             statusItem.Enabled = false;
-            batteryItem = new ToolStripMenuItem("Keep lit on battery too (blinks every few seconds)");
+            batteryItem = new ToolStripMenuItem(BatteryItemText());
             batteryItem.CheckOnClick = true;
             batteryItem.Checked = settings.KeepLitOnBattery;
             batteryItem.Click += delegate { SetKeepLitOnBattery(batteryItem.Checked); };
+            steadyItem = new ToolStripMenuItem("Steady light (no blink, full brightness)");
+            steadyItem.CheckOnClick = true;
+            steadyItem.Checked = settings.SteadyLight;
+            steadyItem.Click += delegate { SetSteadyLight(steadyItem.Checked); };
             pauseItem = new ToolStripMenuItem("Pause");
             pauseItem.CheckOnClick = true;
             pauseItem.Click += delegate { keeper.Paused = pauseItem.Checked; UpdateStatus(); };
@@ -307,7 +405,7 @@ Verbose = no
             menu = new ContextMenuStrip();
             menu.Items.AddRange(new ToolStripItem[]
             {
-                statusItem, new ToolStripSeparator(), batteryItem, pauseItem, autostartItem, new ToolStripSeparator()
+                statusItem, new ToolStripSeparator(), batteryItem, steadyItem, pauseItem, autostartItem, new ToolStripSeparator()
             });
             if (settings.Verbose)
             {
@@ -331,9 +429,12 @@ Verbose = no
             rescanTimer.Interval = 400;
             rescanTimer.Tick += delegate { rescanTimer.Stop(); keeper.RescanSoon(); };
             watcher.DevicesChanged += delegate { rescanTimer.Stop(); rescanTimer.Start(); };
+            watcher.DisplayChanged += OnDisplayChanged;
+            watcher.WatchDisplay();
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             SystemEvents.SessionEnding += OnSessionEnding;
+            SystemEvents.SessionSwitch += OnSessionSwitch;
 
             // "MxKeysAlwaysLit.exe --quit" sets this event to end the running copy cleanly.
             quitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.QuitEventName);
@@ -362,6 +463,38 @@ Verbose = no
             UpdateStatus();
         }
 
+        private string BatteryItemText()
+        {
+            return settings.SteadyLight ? "Keep lit on battery too" : "Keep lit on battery too (blinks every few seconds)";
+        }
+
+        private void SetSteadyLight(bool on)
+        {
+            if (on)
+            {
+                DialogResult answer = MessageBox.Show(
+                    "Steady light holds the backlight on with the keyboard's own factory light test instead of refreshing it. "
+                    + "The light no longer blinks, but:\r\n\r\n"
+                    + "  -  It has one fixed, full brightness.\r\n"
+                    + "  -  On battery it empties the keyboard much sooner.\r\n"
+                    + "  -  The light test is a command that Logitech does not document. Nothing is stored in the keyboard, "
+                    + "and switching the keyboard off and on ends the test.\r\n\r\n"
+                    + "Keyboards without that test are refreshed as before.\r\n\r\n"
+                    + "Switch steady light on?",
+                    Program.AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (answer != DialogResult.Yes)
+                {
+                    steadyItem.Checked = false;
+                    return;
+                }
+            }
+            settings.SteadyLight = on;
+            SettingsFile.Save(settingsPath, "SteadyLight", on ? "yes" : "no", log.Write);
+            log.Write("steady light: " + (on ? "yes" : "no"));
+            keeper.SettingsChanged();
+            UpdateStatus();
+        }
+
         private void OnQuitRequested(object state, bool timedOut)
         {
             try { watcher.BeginInvoke(new MethodInvoker(Shutdown)); } catch { }
@@ -369,7 +502,23 @@ Verbose = no
 
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
-            if (e.Mode == PowerModes.Resume) keeper.RescanSoon();
+            // Windows gives a program about two seconds before it sleeps.
+            if (e.Mode == PowerModes.Suspend) keeper.Sleep(1800);
+            else if (e.Mode == PowerModes.Resume) keeper.WakeUp();
+        }
+
+        private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (e.Reason == SessionSwitchReason.SessionLock) keeper.Locked = true;
+            else if (e.Reason == SessionSwitchReason.SessionUnlock) keeper.Locked = false;
+        }
+
+        private void OnDisplayChanged(bool on)
+        {
+            if (displayKnown && keeper.DisplayOff == !on) return;
+            displayKnown = true;
+            if (settings.Verbose) log.Write(on ? "the display is on" : "the display is off");
+            keeper.DisplayOff = !on;
         }
 
         private void OnSessionEnding(object sender, SessionEndingEventArgs e)
@@ -389,15 +538,19 @@ Verbose = no
             bool lit = false;
             string text;
             string tip;
-            if (keeper.Paused)
+            PauseCause cause = keeper.Cause;
+            if (cause == PauseCause.User)
             {
                 text = "Paused";
                 tip = Program.AppName + ": paused";
             }
-            else if (keeper.IdlePaused)
+            else if (cause != PauseCause.None)
             {
-                text = "Paused: nobody at the PC";
-                tip = Program.AppName + ": paused, nobody at the PC";
+                string why = cause == PauseCause.Idle ? "nobody at the PC"
+                    : (cause == PauseCause.Locked ? "Windows is locked"
+                    : (cause == PauseCause.DisplayOff ? "the display is off" : "the PC is asleep"));
+                text = "Paused: " + why;
+                tip = Program.AppName + ": paused, " + why;
             }
             else if (keyboards.Length == 0)
             {
@@ -412,11 +565,22 @@ Verbose = no
                     if (other.Refreshing) { k = other; break; }     // show one that is being kept lit, if there is one
                 }
                 string source = !k.PowerKnown ? "connected" : (k.ExternalPower ? "on the cable" : "on battery");
-                if (k.Refreshing)
+                if (k.Refreshing && k.Holding)
+                {
+                    lit = true;
+                    text = k.Name + ": kept lit steadily, " + source;
+                    tip = k.Name + ": backlight held on";
+                }
+                else if (k.Refreshing)
                 {
                     lit = true;
                     text = k.Name + ": kept lit, " + source + ", refreshed every " + Every(k.IntervalSeconds);
                     tip = k.Name + ": backlight kept on";
+                }
+                else if (k.BatteryLow)
+                {
+                    text = k.Name + ": battery low, light left to the keyboard";
+                    tip = k.Name + ": battery low, not kept lit";
                 }
                 else
                 {
@@ -429,6 +593,9 @@ Verbose = no
             if (statusItem.Text != text) statusItem.Text = text;
             if (pauseItem.Checked != keeper.Paused) pauseItem.Checked = keeper.Paused;
             if (batteryItem.Checked != settings.KeepLitOnBattery) batteryItem.Checked = settings.KeepLitOnBattery;
+            if (steadyItem.Checked != settings.SteadyLight) steadyItem.Checked = settings.SteadyLight;
+            string batteryText = BatteryItemText();
+            if (batteryItem.Text != batteryText) batteryItem.Text = batteryText;
             Icon wanted = lit ? iconOn : iconOff;
             if (!object.ReferenceEquals(tray.Icon, wanted)) tray.Icon = wanted;
             if (tray.Text != tip) tray.Text = tip;
@@ -450,9 +617,10 @@ Verbose = no
             {
                 SystemEvents.PowerModeChanged -= OnPowerModeChanged;
                 SystemEvents.SessionEnding -= OnSessionEnding;
+                SystemEvents.SessionSwitch -= OnSessionSwitch;
             }
             catch { }
-            keeper.Stop();      // leaves the backlight enabled
+            keeper.Stop();      // leaves the backlight enabled and the light test ended
             ExitThread();
         }
 

@@ -149,14 +149,234 @@ namespace MxBacklight
         /// <summary>Calls a function of the backlight feature and waits for the reply.</summary>
         public byte[] Call(int function, byte[] args, int timeoutMs, int tries, out int error)
         {
+            return CallFeature(Index, function, args, timeoutMs, tries, true, out error);
+        }
+
+        // Calls a function of the feature at this index and waits for the reply. A missing answer is
+        // tried again. An error code from the keyboard is tried again only when retryErrors says so.
+        private byte[] CallFeature(int index, int function, byte[] args, int timeoutMs, int tries, bool retryErrors, out int error)
+        {
             error = HidppLink.ErrTimeout;
             for (int i = 0; i < tries; i++)
             {
-                byte[] r = Link.Request(Device, Index, function, args, timeoutMs, out error);
+                byte[] r = Link.Request(Device, index, function, args, timeoutMs, out error);
                 if (r != null) return r;
                 if (error == HidppLink.ErrWrite || Link.Broken) break;
+                if (!retryErrors && error != HidppLink.ErrTimeout) break;
             }
             return null;
+        }
+
+        // ---- the factory light test -------------------------------------------------------
+        //
+        // Logitech keyboards carry a light test for the production line: feature 0x18A1, which answers
+        // once the "hidden features" switch 0x1E00 is on. It can switch each light of the keyboard on,
+        // the backlight among them. A backlight that was switched on this way is not on the keyboard's
+        // own timer: it stays on until the test is ended or the keyboard is switched off. This is what
+        // the steady light of the engine uses. The test only lives in the keyboard's working memory;
+        // nothing is stored.
+        //
+        // Measured on an MX Keys (Bluetooth, backlight feature version 1):
+        //   0x1E00 function 0 reads the switch, function 1 sets it (one byte, 1 = on).
+        //   0x18A1 function 0 lists the lights the keyboard has, function 1 reads which ones the test
+        //   has switched on, function 2 sets them. Three bytes each. In the first byte 0x10 is the
+        //   backlight (0x01 and 0x02 the battery light, 0x08 Caps Lock); a light whose bit is 0 is
+        //   left to the keyboard.
+        //   Without the switch the test answers with error 5.
+        //   The test brightness is fixed and brighter than the levels the keys of the keyboard choose.
+        //   If the keyboard's own backlight is lit when the test is switched on, the keyboard still
+        //   switches the light off once when its timer ends. Sending the command again brings it back,
+        //   and from then on it stays.
+        //   Switching the hidden features off does not end the test: the light stays on.
+        //   The answers to "set" (0x18A1 function 2, 0x1E00 function 1) carry no content, so an answer
+        //   cannot be told from the late answer to an earlier "set". And a keyboard that gets two
+        //   commands in one Bluetooth radio slot only acts on the second. Together that once left a
+        //   test on that had been "ended": the end of a test is therefore read back, not assumed.
+
+        private const int HiddenSwitchFeature = 0x1E00;
+        private const int LightTestFeature = 0x18A1;
+        private const byte LightTestBacklight = 0x10;
+        private const int NotAllowed = 5;       // HID++ error: this feature needs the hidden switch
+        private const int Busy = 8;             // HID++ error: ask again later
+
+        private int hiddenIndex;
+        private int lightTestIndex;
+        private bool hiddenOn;                  // the switch is on because of us
+
+        /// <summary>The backlight was switched on through the factory light test and not released since.</summary>
+        public bool LightTestOn { get; private set; }
+
+        /// <summary>Something of the light test is still switched on in the keyboard because of us.</summary>
+        public bool LightTestArmed { get { return hiddenOn || LightTestOn; } }
+
+        /// <summary>
+        /// Looks for the factory light test. 1 = the keyboard has it and it can switch the backlight,
+        /// 0 = it cannot be used here (why says what is missing), -1 = the keyboard did not answer.
+        /// Leaves the hidden switch on when the answer is 1, because the hold needs it.
+        /// </summary>
+        public int FindLightTest(out string why)
+        {
+            why = "";
+            int version, error;
+            int hidden = FeatureIndex(Link, Device, HiddenSwitchFeature, 700, 2, out version, out error);
+            if (hidden < 0) { why = "no answer"; return -1; }
+            if (hidden == 0) { why = "the keyboard has no switch for hidden features"; return 0; }
+            int test = FeatureIndex(Link, Device, LightTestFeature, 700, 2, out version, out error);
+            if (test < 0) { why = "no answer"; return -1; }
+            if (test == 0) { why = "the keyboard has no factory light test"; return 0; }
+            hiddenIndex = hidden;
+            lightTestIndex = test;
+            if (!SwitchHidden(true, out error))
+            {
+                why = "the hidden features could not be switched on (error " + error + ")";
+                return error == HidppLink.ErrTimeout || error == HidppLink.ErrWrite ? -1 : 0;
+            }
+            byte[] lights = CallFeature(lightTestIndex, 0, null, 700, 2, false, out error);
+            if (lights == null && error == NotAllowed && SwitchHidden(true, out error))
+            {
+                // The switch did not take: its answer was that of an earlier command. Once more.
+                lights = CallFeature(lightTestIndex, 0, null, 700, 2, false, out error);
+            }
+            if (lights == null)
+            {
+                why = "the light test did not list its lights (error " + error + ")";
+                bool silent = error == HidppLink.ErrTimeout || error == HidppLink.ErrWrite;
+                int ignored;
+                SwitchHidden(false, out ignored);
+                return silent ? -1 : 0;
+            }
+            if (lights.Length < 1 || (lights[0] & LightTestBacklight) == 0)
+            {
+                why = "the light test of this keyboard has no backlight";
+                int ignored;
+                SwitchHidden(false, out ignored);
+                return 0;
+            }
+            return 1;
+        }
+
+        private bool SwitchHidden(bool on, out int error)
+        {
+            byte[] r = CallFeature(hiddenIndex, 1, new byte[] { (byte)(on ? 1 : 0) }, 700, 3, false, out error);
+            if (r == null) return false;
+            hiddenOn = on;
+            return true;
+        }
+
+        /// <summary>
+        /// Switches the backlight on through the factory light test, or confirms that it is.
+        /// Meant to be repeated: see the notes above. Call FindLightTest first.
+        /// </summary>
+        public bool LightTestHold(out int error)
+        {
+            error = NoBacklight;
+            if (hiddenIndex <= 0 || lightTestIndex <= 0) return false;
+            if (!hiddenOn && !SwitchHidden(true, out error)) return false;
+            byte[] on = new byte[] { LightTestBacklight, 0, 0 };
+            byte[] r = CallFeature(lightTestIndex, 2, on, 700, 2, false, out error);
+            if (r == null && error == NotAllowed)
+            {
+                // The keyboard has forgotten the switch, as it does when it is switched off and on.
+                hiddenOn = false;
+                if (!SwitchHidden(true, out error)) return false;
+                r = CallFeature(lightTestIndex, 2, on, 700, 2, false, out error);
+            }
+            if (r == null) return false;
+            LightTestOn = true;
+            return true;
+        }
+
+        /// <summary>
+        /// Ends the factory light test and switches the hidden features off again, which hands the
+        /// backlight back to the keyboard. True once the keyboard has shown both when asked for its
+        /// state; until then LightTestArmed stays true, and the call can be repeated. Also true, with
+        /// its error code, when the keyboard refused: then there is nothing left to try.
+        /// </summary>
+        public bool LightTestRelease(out int error)
+        {
+            error = 0;
+            if (hiddenIndex <= 0 || lightTestIndex <= 0) return true;
+            if (!hiddenOn && !LightTestOn) return true;
+
+            // The test is ended even if no hold was ever confirmed: the keyboard may have taken one
+            // whose answer got lost. And the answer to "end the test" is not taken as proof, see the
+            // notes above: the keyboard is asked for the state of the test until it reads "all off".
+            byte[] off = new byte[] { 0, 0, 0 };
+            bool ended = false;
+            bool cannotAsk = false;
+            for (int round = 0; round < 5 && !ended; round++)
+            {
+                Link.StashPending();
+                byte[] r = CallFeature(lightTestIndex, 2, off, 700, 2, false, out error);
+                if (r == null && error == NotAllowed)
+                {
+                    // The switch is off: the keyboard was switched off and on, or it took an earlier
+                    // "switch off". The test can only be reached with the switch on.
+                    if (SwitchHidden(true, out error)) continue;
+                }
+                if (r == null)
+                {
+                    if (Refused(error)) return GaveUp(error, out error);
+                    return false;       // no answer: to be asked again
+                }
+                Link.StashPending();
+                byte[] state = CallFeature(lightTestIndex, 1, null, 700, 2, false, out error);
+                if (state == null)
+                {
+                    if (error == NotAllowed) continue;
+                    if (!Refused(error)) return false;
+                    cannotAsk = true;       // a keyboard that cannot be asked: the answer above has to do
+                    break;
+                }
+                ended = state.Length >= 3 && state[0] == 0 && state[1] == 0 && state[2] == 0;
+            }
+            if (!ended && !cannotAsk)
+            {
+                error = HidppLink.ErrTimeout;
+                return false;
+            }
+            LightTestOn = false;
+
+            for (int round = 0; round < 5; round++)
+            {
+                Link.StashPending();
+                byte[] r = CallFeature(hiddenIndex, 1, new byte[] { 0 }, 700, 2, false, out error);
+                if (r == null)
+                {
+                    if (Refused(error)) return GaveUp(error, out error);
+                    return false;
+                }
+                Link.StashPending();
+                byte[] state = CallFeature(hiddenIndex, 0, null, 700, 2, false, out error);
+                if (state == null)
+                {
+                    if (Refused(error)) return GaveUp(error, out error);
+                    return false;
+                }
+                if (state.Length >= 1 && state[0] == 0)
+                {
+                    hiddenOn = false;
+                    error = 0;
+                    return true;
+                }
+            }
+            error = HidppLink.ErrTimeout;
+            return false;
+        }
+
+        // The keyboard answered with a refusal, and asking again would not change that.
+        private bool GaveUp(int refusal, out int error)
+        {
+            LightTestOn = false;
+            hiddenOn = false;
+            error = refusal;
+            return true;
+        }
+
+        /// <summary>True for an error code that the keyboard itself answered with, other than "busy".</summary>
+        public static bool Refused(int error)
+        {
+            return error > 0 && error != Busy;
         }
 
         /// <summary>enabled, options, supportedOptions, ... or null.</summary>
@@ -215,6 +435,22 @@ namespace MxBacklight
 
         /// <summary>Battery status byte: 1..4 are the charging states, so the cable is plugged in.</summary>
         public static bool IsExternalPower(int status) { return status >= 1 && status <= 4; }
+
+        /// <summary>
+        /// The charge in percent from the first two bytes of a battery reply or notification,
+        /// or 0 when the keyboard does not say. Most keyboards only know a few steps.
+        /// </summary>
+        public static int BatteryPercent(int feature, int first, int second)
+        {
+            if (first > 0 && first <= 100) return first;
+            if (feature != 0x1004) return 0;
+            // UNIFIED_BATTERY without a percentage: critical, low, good, full as bits 0..3
+            if ((second & 0x01) != 0) return 5;
+            if ((second & 0x02) != 0) return 15;
+            if ((second & 0x04) != 0) return 50;
+            if ((second & 0x08) != 0) return 100;
+            return 0;
+        }
 
         /// <summary>
         /// True when the keyboard reports that it is on its charging cable.
