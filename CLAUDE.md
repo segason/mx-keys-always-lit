@@ -39,4 +39,4 @@ Steady light uses two engineering features that Logitech does not document: `0x1
 
 ## Not known yet
 
-Receivers (Logi Bolt, Unifying) with a backlit keyboard, other keyboards, how long a charge lasts with steady light, and a keyboard moved to another computer by something other than its own keys (such as Logi Flow). See "Tested and not tested" in the README.
+Receivers (Logi Bolt, Unifying) with a backlit keyboard, other keyboards, how long a charge lasts with steady light, and a keyboard moved by Logi Flow to a computer that does not run the program. Flow between two computers that both run it works: Flow changes computers without the program seeing it, and the program where the keyboard arrives takes the hold over. See "Tested and not tested" in the README.
