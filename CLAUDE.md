@@ -1,0 +1,42 @@
+# Working on MX Keys Always Lit
+
+Notes for Claude Code, and for anyone else who changes this program. Read `README.md` first: its "How it works" part holds the facts about the keyboard that the design rests on, all measured on a real keyboard.
+
+## What is where
+
+- `src/Hidpp.cs`: finding the keyboard's HID interfaces, and the HID++ 2.0 link (requests, software id, setting late answers aside).
+- `src/Backlight.cs`: one keyboard. Feature lookup, the backlight refresh, the light test, the Easy-Switch keys.
+- `src/Keeper.cs`: the engine. Finds keyboards, refreshes or holds the light, pauses and lets go.
+- `src/Program.cs`: the tray program, the settings file, the log, and the Windows events (lock, display, sleep).
+- `tests/engine-check.ps1`: drives the real engine against a real keyboard (see Testing).
+
+## Building
+
+- `build.cmd` builds `bin\MxKeysAlwaysLit.exe` with the C# compiler that ships with Windows. That compiler only knows C# 5: no `$"..."` strings, no `?.`, no expression-bodied members.
+- `build.cmd` first runs `bin\MxKeysAlwaysLit.exe --quit`, which stops every running copy of the program, wherever it was started from. To build without touching a running copy, call the compiler directly:
+
+  ```
+  %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /out:bin\MxKeysAlwaysLit.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\Hidpp.cs src\Backlight.cs src\Keeper.cs src\Program.cs
+  ```
+
+- Only one copy of the program runs at a time. Its settings (`MxKeysAlwaysLit.ini`) and its log (`MxKeysAlwaysLit.log`) sit next to the exe.
+
+## Rules for talking to the keyboard
+
+Steady light uses two engineering features that Logitech does not document: `0x1E00` switches the hidden features on and off, and `0x18A1` is the light test. Keep to these rules:
+
+- Use only commands that the keyboard forgets when it is switched off. The one stored setting the program writes is the backlight's "enabled" flag (`0x1982` setConfig), and it must always be put back to enabled.
+- Never call these features, not even functions that look like reads: `0x1802` (resets the keyboard), `0x1805` (wipes its pairings), `0x1806`, `0x1830` (power modes), `0x00C2` (firmware update), `0x1861`, `0x18B0` (stops normal key reports), `0x1803` (GPIO). Do not write to `0x1EB0` or `0x1A20`: they store settings.
+- Divert the Easy-Switch keys (controls `0xD1` to `0xD3` of `0x1B04`) only the temporary way, never the persistent way.
+- Look feature indexes up every time, and have each index confirmed by FeatureSet (`0x0001` function 1). Otherwise a late answer to an earlier question can be taken for the next one.
+- A set command answers with zeros whatever it did, so only reads tell what the keyboard did. After any experiment, put the keyboard back and read each step back: the light test cleared (`0x18A1` function 2 with zeros) before the hidden features are switched off (`0x1E00` function 1 with 0), the own backlight enabled, the Easy-Switch keys given back.
+
+## Testing
+
+- `tests\engine-check.ps1` runs the engine against the keyboard, and reads the keyboard back through a second connection after every step: about 180 checks, plus `-Stress 10` and `-Noise 6` (see the top of the script). Quit the program first, have the keyboard connected to this PC, and leave the PC alone for two minutes: the check refuses to start otherwise. It switches the keyboard's light on and off for about four minutes. Every run has to end with `0 failed, 0 engine complaints` on the last line of its log in `bin\`.
+- The check recognises the engine's log lines by their text, so a log sentence that changes may need the same change in the script.
+- What the eye sees cannot be measured from the PC: a blink, a dip, the brightness. Ask a person to look, and give them short, guided steps.
+
+## Not known yet
+
+Receivers (Logi Bolt, Unifying) with a backlit keyboard, other keyboards, how long a charge lasts with steady light, and a keyboard moved to another computer by something other than its own keys (such as Logi Flow). See "Tested and not tested" in the README.
