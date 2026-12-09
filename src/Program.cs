@@ -89,17 +89,29 @@ BatteryIntervalSeconds = 4
 
 # Steady light: hold the backlight on with the keyboard's own factory light test instead of
 # refreshing it. There is no blink at all, on battery and on the cable. The price:
-#   - the light has one fixed, full brightness
+#   - the light has one fixed, full brightness, and the brightness keys do nothing meanwhile
 #   - on battery it empties the keyboard much sooner
-#   - the light test is a command that Logitech does not document. Nothing is stored in the
-#     keyboard, and switching the keyboard off and on ends the test.
+#   - the light test is a command that Logitech does not document. It is not stored in the
+#     keyboard: switching the keyboard off and on ends it.
+#   - while the light is held, the keyboard's own backlight is switched off, so that its timer
+#     cannot switch the light off at the end of a typing pause. The keyboard remembers that
+#     setting, so this program switches it back on whenever the hold ends, and whenever it finds
+#     it still off later (after a crash, for example).
 # Keyboards without that test are refreshed as described above. Tested on the original MX Keys.
 # The menu of the icon near the clock has a switch for this setting.
 SteadyLight = no
 
-# Seconds between two repeats of the steady light command, from 0.3 to 30. If the keyboard
-# switches the light off, which it does once after steady light starts, it is back within this time.
+# Seconds between two repeats of the steady light command, from 0.3 to 30. If the light goes out
+# anyway, it is back within this time.
 SteadyRepeatSeconds = 1
+
+# While the light is held, the Easy-Switch keys (1, 2, 3) come to this program instead of the
+# keyboard. A press hands the light back to the keyboard, then changes computers as the key would.
+#   - pairing a new device (holding a key down for 3 seconds) needs a pause first: Pause in the menu
+#   - if this program is stopped hard, the keys do nothing until the keyboard is switched off and on
+# no = the keys stay with the keyboard. A keyboard that changes computers while the light is held
+# then stays lit over there, with its own backlight off, until it comes back or is switched off and on.
+HandleEasySwitchKeys = yes
 
 # How a refresh is sent: auto, tight or careful.
 #   tight   = OFF and ON follow each other as closely as the radio link allows
@@ -183,6 +195,9 @@ Verbose = no
                             break;
                         case "steadyrepeatseconds":
                             if (isNumber) settings.SteadyRepeatSeconds = Clamp(number, 0.3, 30); else understood = false;
+                            break;
+                        case "handleeasyswitchkeys":
+                            settings.HandleEasySwitchKeys = IsYes(value);
                             break;
                         case "pausewhenlocked":
                             settings.PauseWhenLocked = IsYes(value);
@@ -472,13 +487,20 @@ Verbose = no
         {
             if (on)
             {
+                string keys = settings.HandleEasySwitchKeys
+                    ? "  -  While the light is held, the keyboard's own backlight is switched off and its Easy-Switch keys (1, 2, 3) "
+                      + "come to this program, which hands the light back before it changes computers. Both are given back when the hold ends. "
+                      + "Pairing a new device needs a pause first.\r\n\r\n"
+                    : "  -  While the light is held, the keyboard's own backlight is switched off. It is switched back on when the hold ends. "
+                      + "A keyboard that changes computers while the light is held stays lit over there.\r\n\r\n";
                 DialogResult answer = MessageBox.Show(
                     "Steady light holds the backlight on with the keyboard's own factory light test instead of refreshing it. "
                     + "The light no longer blinks, but:\r\n\r\n"
-                    + "  -  It has one fixed, full brightness.\r\n"
+                    + "  -  It has one fixed, full brightness, and the brightness keys do nothing meanwhile.\r\n"
                     + "  -  On battery it empties the keyboard much sooner.\r\n"
-                    + "  -  The light test is a command that Logitech does not document. Nothing is stored in the keyboard, "
-                    + "and switching the keyboard off and on ends the test.\r\n\r\n"
+                    + "  -  The light test is a command that Logitech does not document. It is not stored in the keyboard, "
+                    + "and switching the keyboard off and on ends it.\r\n"
+                    + keys
                     + "Keyboards without that test are refreshed as before.\r\n\r\n"
                     + "Switch steady light on?",
                     Program.AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Information);
@@ -568,7 +590,7 @@ Verbose = no
                 if (k.Refreshing && k.Holding)
                 {
                     lit = true;
-                    text = k.Name + ": kept lit steadily, " + source;
+                    text = k.Name + ": kept lit steadily, " + source + (k.SwitchKeys ? ", Easy-Switch keys handled here" : "");
                     tip = k.Name + ": backlight held on";
                 }
                 else if (k.Refreshing)

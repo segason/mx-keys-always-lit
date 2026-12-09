@@ -184,10 +184,19 @@ namespace MxBacklight
         //   left to the keyboard.
         //   Without the switch the test answers with error 5.
         //   The test brightness is fixed and brighter than the levels the keys of the keyboard choose.
-        //   If the keyboard's own backlight is lit when the test is switched on, the keyboard still
-        //   switches the light off once when its timer ends. Sending the command again brings it back,
-        //   and from then on it stays.
+        //   While the keyboard's own backlight is enabled, its timer still switches the light off 5 s
+        //   after the last key press, also while the test holds it: a dip at the end of every typing
+        //   pause, however often the test command is repeated (seen at every 0.25 s). The next command
+        //   brings the light back, but the dark moment shows.
+        //   With the keyboard's own backlight switched off (BACKLIGHT2 setConfig, enabled 0) the test
+        //   still lights the backlight, and the timer has nothing left to switch off: no dip. The
+        //   brightness keys do nothing meanwhile. That switch is a documented setting, but the keyboard
+        //   keeps it across power off, so whoever switches it off has to switch it back on: see
+        //   SetOwnLight and the engine.
         //   Switching the hidden features off does not end the test: the light stays on.
+        //   Switching the keyboard off and on ends the test and switches the hidden features off.
+        //   After a visit to another computer over Easy-Switch the hidden features are off, but the test
+        //   is still on.
         //   The answers to "set" (0x18A1 function 2, 0x1E00 function 1) carry no content, so an answer
         //   cannot be told from the late answer to an earlier "set". And a keyboard that gets two
         //   commands in one Bluetooth radio slot only acts on the second. Together that once left a
@@ -205,6 +214,12 @@ namespace MxBacklight
 
         /// <summary>The backlight was switched on through the factory light test and not released since.</summary>
         public bool LightTestOn { get; private set; }
+
+        /// <summary>
+        /// The last LightTestHold found that the keyboard had forgotten the hidden switch: it was switched
+        /// off and on, or came back from another computer, so it may have forgotten more than that.
+        /// </summary>
+        public bool Rearmed { get; private set; }
 
         /// <summary>Something of the light test is still switched on in the keyboard because of us.</summary>
         public bool LightTestArmed { get { return hiddenOn || LightTestOn; } }
@@ -290,14 +305,17 @@ namespace MxBacklight
         public bool LightTestHold(out int error)
         {
             error = NoBacklight;
+            Rearmed = false;
             if (hiddenIndex <= 0 || lightTestIndex <= 0) return false;
             if (!hiddenOn && !SwitchHidden(true, out error)) return false;
             byte[] on = new byte[] { LightTestBacklight, 0, 0 };
             byte[] r = CallFeature(lightTestIndex, 2, on, 700, 2, false, out error);
             if (r == null && error == NotAllowed)
             {
-                // The keyboard has forgotten the switch, as it does when it is switched off and on.
+                // The keyboard has forgotten the switch, as it does when it is switched off and on,
+                // or when it comes back from another computer.
                 hiddenOn = false;
+                Rearmed = true;
                 if (!SwitchHidden(true, out error)) return false;
                 r = CallFeature(lightTestIndex, 2, on, 700, 2, false, out error);
             }
@@ -397,6 +415,234 @@ namespace MxBacklight
         public static bool Refused(int error)
         {
             return error > 0 && error != Busy;
+        }
+
+        // ---- the keyboard's own backlight during a hold -----------------------------------
+
+        /// <summary>The keyboard's own backlight was switched off by this program and is not confirmed on again.</summary>
+        public bool OwnLightOff { get; private set; }
+
+        /// <summary>
+        /// Switches the keyboard's own backlight on or off (BACKLIGHT2 "enabled") and keeps every other
+        /// setting as the keyboard reports it. True once the keyboard reads back as asked; changed says
+        /// whether it had to be switched. Also true when the keyboard refused, with error set: asking
+        /// again would not change that. False with no answer: to be called again.
+        /// afterWrite, if given, runs right after each write has been confirmed and before it is read
+        /// back: the engine sends the light test command there, so that a light the write took down is
+        /// back after one radio slot.
+        /// </summary>
+        public bool SetOwnLight(bool on, Action afterWrite, out bool changed, out int error)
+        {
+            changed = false;
+            error = HidppLink.ErrTimeout;
+            for (int round = 0; round < 4; round++)
+            {
+                Link.StashPending();
+                byte[] config = GetConfig(700, 2, out error);
+                if (config == null || config.Length < 3) return false;
+                if ((config[0] != 0) == on)
+                {
+                    OwnLightOff = !on;
+                    error = 0;
+                    return true;
+                }
+                // Counted as off from the first write on: a write whose answer gets lost may still have
+                // switched it off, and then it has to be switched on again later.
+                if (!on) OwnLightOff = true;
+                changed = true;
+                Link.StashPending();
+                if (!SetConfig(BuildSet(config, on, 0xFF), out error) && Refused(error))
+                {
+                    // Nothing left to try, and the last reading said it is not as asked: off stays
+                    // on, and on stays off. Either way there is nothing to undo.
+                    OwnLightOff = false;
+                    return true;
+                }
+                if (afterWrite != null) afterWrite();
+            }
+            error = HidppLink.ErrTimeout;
+            return false;
+        }
+
+        // ---- the Easy-Switch keys -----------------------------------------------------------
+        //
+        // While the light is held, the light test is on and the keyboard's own backlight is off. A
+        // keyboard that went over to another computer like that would keep its test light on over
+        // there, and its own backlight off, until it is back here or switched off and on. So while the
+        // light is held the engine takes over the Easy-Switch keys: REPROG_CONTROLS_V4 (0x1B04) can send
+        // a key to the program instead of the keyboard ("divert"). The keyboard forgets that when it is
+        // switched off; the kind it would remember ("persistently divert") is never used. A press then
+        // reaches the engine, which hands the light back, gives the keys back, and tells the keyboard
+        // to change over to that computer with CHANGE_HOST (0x1814), as the key would have done itself.
+        //
+        // Measured on an MX Keys (Bluetooth): 24 controls, among them the Easy-Switch keys 0xD1, 0xD2
+        // and 0xD3, which can be diverted. CHANGE_HOST function 0 answers the number of computers (3)
+        // and the one the keyboard is on now, counted from 0.
+
+        private const int ReprogFeature = 0x1B04;
+        private const int ChangeHostFeature = 0x1814;
+        private const int FirstSwitchKey = 0xD1;        // Easy-Switch key 1; key 2 and 3 follow
+        private const byte Divertable = 0x20;           // getCidInfo flags
+        private const byte DivertOn = 0x03;             // setCidReporting: divert, and the divert bit is valid
+        private const byte DivertOff = 0x02;            // setCidReporting: do not divert, and the divert bit is valid
+
+        private int reprogIndex;
+        private int changeHostIndex;
+        private int[] switchKeys;
+
+        /// <summary>How many computers the keyboard can be paired with, and the one it is on now (from 0).</summary>
+        public int HostCount { get; private set; }
+        public int CurrentHost { get; private set; }
+
+        /// <summary>The Easy-Switch keys were handed to this program and not confirmed back with the keyboard.</summary>
+        public bool SwitchKeysDiverted { get; private set; }
+
+        /// <summary>FindEasySwitch found the keys, so they can be handed over and back.</summary>
+        public bool SwitchKeysKnown { get { return reprogIndex > 0 && switchKeys != null; } }
+
+        /// <summary>
+        /// Looks for what it takes to handle the Easy-Switch keys. 1 = possible, 0 = not possible on this
+        /// keyboard (why says why), -1 = the keyboard did not answer. Changes nothing in the keyboard.
+        /// </summary>
+        public int FindEasySwitch(out string why)
+        {
+            why = "";
+            int version, error;
+            int reprog = FeatureIndex(Link, Device, ReprogFeature, 700, 2, out version, out error);
+            if (reprog < 0) { why = "no answer"; return -1; }
+            if (reprog == 0) { why = "the keyboard cannot hand its keys to a program"; return 0; }
+            int change = FeatureIndex(Link, Device, ChangeHostFeature, 700, 2, out version, out error);
+            if (change < 0) { why = "no answer"; return -1; }
+            if (change == 0) { why = "the keyboard cannot be told to change computers"; return 0; }
+            byte[] host = CallFeature(change, 0, null, 700, 2, false, out error);
+            if (host == null || host.Length < 2)
+            {
+                why = "the keyboard did not say which computer it is on (error " + error + ")";
+                return host == null && !Refused(error) ? -1 : 0;
+            }
+            byte[] count = CallFeature(reprog, 0, null, 700, 2, false, out error);
+            if (count == null || count.Length < 1)
+            {
+                why = "the keyboard did not list its keys (error " + error + ")";
+                return count == null && !Refused(error) ? -1 : 0;
+            }
+            System.Collections.Generic.List<int> keys = new System.Collections.Generic.List<int>();
+            for (int i = 0; i < count[0] && keys.Count < 3; i++)
+            {
+                byte[] info = CallFeature(reprog, 1, new byte[] { (byte)i }, 700, 2, false, out error);
+                if (info == null)
+                {
+                    if (Refused(error)) continue;
+                    why = "no answer";
+                    return -1;
+                }
+                if (info.Length < 5) continue;
+                int cid = (info[0] << 8) | info[1];
+                if (cid >= FirstSwitchKey && cid < FirstSwitchKey + 3 && (info[4] & Divertable) != 0) keys.Add(cid);
+            }
+            if (keys.Count == 0) { why = "its Easy-Switch keys cannot be handed to a program"; return 0; }
+            reprogIndex = reprog;
+            changeHostIndex = change;
+            HostCount = host[0];
+            CurrentHost = host[1];
+            switchKeys = keys.ToArray();
+            return 1;
+        }
+
+        /// <summary>
+        /// Hands the Easy-Switch keys to this program (divert = true) or back to the keyboard, and reads
+        /// each key back. True once every key reads back as asked, or when the keyboard refused (error
+        /// set): asking again would not change that. False with no answer: to be called again.
+        /// changed says whether any key had to be switched. Call FindEasySwitch first; giving the keys
+        /// back without it does nothing and is true.
+        /// </summary>
+        public bool DivertSwitchKeys(bool divert, out bool changed, out int error)
+        {
+            changed = false;
+            error = 0;
+            if (reprogIndex <= 0 || switchKeys == null)
+            {
+                if (divert) error = NoBacklight;
+                return !divert;
+            }
+            int refusal = 0;
+            // Believed to be the other way round already: then each key is switched first and read
+            // back after, which saves a question per key when the keyboard is about to leave.
+            bool believedOther = SwitchKeysDiverted != divert;
+            foreach (int cid in switchKeys)
+            {
+                byte hi = (byte)(cid >> 8), lo = (byte)cid;
+                bool done = false, refused = false;
+                bool write = believedOther;
+                for (int round = 0; round < 3 && !done && !refused; round++)
+                {
+                    if (write)
+                    {
+                        if (divert) SwitchKeysDiverted = true;  // from the first try on, as with the backlight
+                        changed = true;
+                        Link.StashPending();
+                        byte[] r = CallFeature(reprogIndex, 3, new byte[] { hi, lo, divert ? DivertOn : DivertOff, 0, 0 }, 700, 2, false, out error);
+                        if (r == null && Refused(error))
+                        {
+                            refused = true;
+                            break;
+                        }
+                    }
+                    write = true;
+                    Link.StashPending();
+                    byte[] state = CallFeature(reprogIndex, 2, new byte[] { hi, lo }, 700, 2, false, out error);
+                    if (state == null)
+                    {
+                        if (!Refused(error)) return false;
+                        refused = true;
+                        break;
+                    }
+                    // Unlike the light test, this answer names its key, so a late answer cannot pass for it.
+                    done = state.Length >= 3 && state[0] == hi && state[1] == lo && ((state[2] & 0x01) != 0) == divert;
+                }
+                if (refused)
+                {
+                    refusal = error;
+                    continue;
+                }
+                if (!done)
+                {
+                    error = HidppLink.ErrTimeout;
+                    return false;
+                }
+            }
+            // A refused divert may have left some keys diverted: the caller gives them back.
+            if (!divert || refusal == 0) SwitchKeysDiverted = divert;
+            error = refusal;
+            return true;
+        }
+
+        /// <summary>
+        /// The computer (from 0) whose Easy-Switch key a "diverted keys" notification shows pressed,
+        /// when that is not the computer the keyboard is on now. -1 for any other report.
+        /// </summary>
+        public int SwitchKeyPressed(byte[] b)
+        {
+            if (reprogIndex <= 0 || b == null || b.Length < 6) return -1;
+            if (b[2] != (byte)reprogIndex || b[3] != 0x00) return -1;   // event 0, sent by the keyboard itself
+            for (int i = 4; i + 1 < b.Length && i < 12; i += 2)
+            {
+                int cid = (b[i] << 8) | b[i + 1];
+                int host = cid - FirstSwitchKey;
+                if (host >= 0 && host < 3 && host < HostCount && host != CurrentHost) return host;
+            }
+            return -1;
+        }
+
+        /// <summary>
+        /// Tells the keyboard to change over to another computer (from 0), as its Easy-Switch key would.
+        /// The keyboard leaves at once, so no answer is awaited. False if it could not be written.
+        /// </summary>
+        public bool SwitchHost(int host)
+        {
+            if (changeHostIndex <= 0) return false;
+            Link.StashPending();
+            return Link.Send(Device, changeHostIndex, 1, new byte[] { (byte)host }, Link.SoftwareId, 250) == 0;
         }
 
         /// <summary>enabled, options, supportedOptions, ... or null.</summary>

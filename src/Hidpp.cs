@@ -376,8 +376,20 @@ namespace MxBacklight
                     while (queue.Count > 4096) queue.Dequeue();
                     Monitor.PulseAll(queue);
                 }
+                // Software id 0: the device speaks by itself (a key it was told to send here, its battery).
+                Action notified = Notified;
+                if (notified != null && n >= 4 && (r.Data[0] == 0x10 || r.Data[0] == 0x11) && (r.Data[3] & 0x0F) == 0)
+                {
+                    try { notified(); } catch { }
+                }
             }
         }
+
+        /// <summary>
+        /// Called on the reading thread when a report arrives that the device sent by itself, not as an
+        /// answer. The report stays in the queue as usual. Must return at once.
+        /// </summary>
+        public volatile Action Notified;
 
         /// <summary>Writes one raw report (first byte = report id). Returns 0, or a Win32 error code.</summary>
         public int Write(byte[] report, int timeoutMs)

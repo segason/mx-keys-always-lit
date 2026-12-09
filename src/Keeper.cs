@@ -42,6 +42,13 @@ namespace MxBacklight
         /// <summary>Seconds between two repeats of the hold command. A light the keyboard switched off is back within this time.</summary>
         public double SteadyRepeatSeconds = 1.0;
 
+        /// <summary>
+        /// While the light is held, the Easy-Switch keys come to this program, which hands the light back
+        /// to the keyboard before it changes computers. No: the keys stay with the keyboard, and a keyboard
+        /// that changes computers while the light is held stays lit over there.
+        /// </summary>
+        public bool HandleEasySwitchKeys = true;
+
         /// <summary>Stop refreshing after this many minutes without input on this PC. 0 = never stop.</summary>
         public int IdlePauseMinutes = 0;
 
@@ -57,10 +64,10 @@ namespace MxBacklight
         public override string ToString()
         {
             return string.Format(CultureInfo.InvariantCulture,
-                "on cable {0} every {1} s, on battery {2} every {3} s, steady light {4} repeated every {5} s, mode {6}, gap {7} ms, effect {8}, idle pause {9} min, pause when locked {10}, pause when the display is off {11}",
+                "on cable {0} every {1} s, on battery {2} every {3} s, steady light {4} repeated every {5} s, Easy-Switch keys handled {6}, mode {7}, gap {8} ms, effect {9}, idle pause {10} min, pause when locked {11}, pause when the display is off {12}",
                 KeepLitOnCable ? "yes" : "no", PoweredIntervalSeconds, KeepLitOnBattery ? "yes" : "no", BatteryIntervalSeconds,
-                SteadyLight ? "yes" : "no", SteadyRepeatSeconds, Mode, GapMs, Effect, IdlePauseMinutes, PauseWhenLocked ? "yes" : "no",
-                PauseWhenDisplayOff ? "yes" : "no");
+                SteadyLight ? "yes" : "no", SteadyRepeatSeconds, HandleEasySwitchKeys ? "yes" : "no", Mode, GapMs, Effect, IdlePauseMinutes,
+                PauseWhenLocked ? "yes" : "no", PauseWhenDisplayOff ? "yes" : "no");
         }
     }
 
@@ -76,6 +83,7 @@ namespace MxBacklight
         public bool ExternalPower;
         public bool Refreshing;         // false: the settings leave this keyboard alone on its current power source
         public bool Holding;            // kept lit by the factory light test, not by refreshes
+        public bool SwitchKeys;         // its Easy-Switch keys come to this program right now
         public bool BatteryLow;         // steady light gave way to a nearly empty battery
         public double IntervalSeconds;
         public bool Careful;
@@ -97,6 +105,9 @@ namespace MxBacklight
         private const double WakeLeadMs = 600;              // on battery, start this long before a refresh is due
         private const double PowerCheckRoomMs = 3000;       // a power check must not make the next refresh late
         private const int LowBatteryPercent = 10;           // steady light stops here, see BatteryLow
+        private const double OwnCheckEveryMs = 10000;       // during a hold: is the own backlight still off, are the keys still here
+        private const double HandsOffMs = 10000;            // after an Easy-Switch press: the keyboard is on its way out
+        private const int ChangesLogged = 3;                // "another program changed it back" is logged this often per keyboard
 
         // Seen once on an MX Keys on battery: refreshes that arrived just as the keyboard's own 5-second
         // timer ran out made the light flicker for seconds. The cause is not proven, so as a precaution a
@@ -147,6 +158,17 @@ namespace MxBacklight
             public int ReleaseFailures;     // tries in a row to end the light test that the keyboard did not confirm
             public double NextReleaseAt;    // when the next such try may be made
             public int BatteryPercent;      // 0 = not known
+
+            public double NextOwnCheckAt;   // during a hold: when to check the own backlight and the keys again
+            public bool OwnLightRefused;    // the keyboard would not switch its own backlight off
+            public long OwnLightChanges;    // times the own backlight was found switched on again during a hold
+            public bool SwitchKeysChecked;  // asked this keyboard whether its Easy-Switch keys can come to us
+            public bool SwitchKeysCapable;  // they can
+            public long SwitchKeysChanges;  // times the keys were found back with the keyboard during a hold
+            public long SwitchPresses;      // Easy-Switch presses handled
+            public bool OwnLightLogged;     // "its own backlight is off while the light is held" was logged
+            public bool KeysLogged;         // "its Easy-Switch keys come to this app" was logged
+            public double HandsOffUntil;    // no hold before this: an Easy-Switch press sent the keyboard away
         }
 
         // One HID++ interface: a receiver, or one Bluetooth device.
@@ -173,10 +195,13 @@ namespace MxBacklight
         private readonly List<Port> ports = new List<Port>();
         private readonly Dictionary<string, double> ignored = new Dictionary<string, double>();
 
-        // Keyboards that were sent a light test command and have not confirmed its end since. An entry
-        // outlives the slot and the link, so that a keyboard that went away with its light test on
-        // has it ended when it is seen again.
-        private readonly HashSet<string> testOpen = new HashSet<string>();
+        // What a hold may have left switched in a keyboard, until the keyboard has confirmed it undone.
+        [Flags]
+        private enum Open { None = 0, Test = 1, OwnLight = 2, Keys = 4 }
+
+        // By keyboard (see Key). An entry outlives the slot and the link, so that a keyboard that went
+        // away in the middle of a hold has it undone when it is seen again.
+        private readonly Dictionary<string, Open> open = new Dictionary<string, Open>();
         private readonly AutoResetEvent wake = new AutoResetEvent(false);
         private readonly object statusLock = new object();
         private KeyboardStatus[] status = new KeyboardStatus[0];
@@ -210,7 +235,7 @@ namespace MxBacklight
             thread.Start();
         }
 
-        /// <summary>Stops, and leaves every keyboard with its backlight enabled and its light test ended.</summary>
+        /// <summary>Stops, and leaves every keyboard with its backlight enabled, its light test ended and its keys its own.</summary>
         public void Stop()
         {
             Thread t = thread;
@@ -430,7 +455,7 @@ namespace MxBacklight
                                         if (s.Target == null || p.Link.Broken || NeedsRelease(p, s)) continue;
                                     }
                                     now = HidppLink.NowMs;
-                                    if (wanted && now >= s.NextPulseAt)
+                                    if (wanted && now >= s.NextPulseAt && now >= s.HandsOffUntil)
                                     {
                                         int steady = SteadyChoice(p, s);
                                         if (steady > 0) Hold(p, s);
@@ -471,10 +496,11 @@ namespace MxBacklight
                     if (s.Target == null) due = Math.Min(due, s.NextProbeAt);
                     else if (!pausedNow)
                     {
+                        double next = Math.Max(s.NextPulseAt, s.HandsOffUntil);
                         if (!Wanted(s)) due = Math.Min(due, s.NextPowerCheckAt);
-                        else if (s.Holding) due = Math.Min(due, s.NextPulseAt);     // a hold asks for the power source itself
-                        else if (s.NextPowerCheckAt < s.NextPulseAt - PowerCheckRoomMs) due = Math.Min(due, s.NextPowerCheckAt);
-                        else due = Math.Min(due, s.NextPulseAt);
+                        else if (s.Holding) due = Math.Min(due, next);     // a hold asks for the power source itself
+                        else if (s.NextPowerCheckAt < next - PowerCheckRoomMs) due = Math.Min(due, s.NextPowerCheckAt);
+                        else due = Math.Min(due, next);
                     }
                 }
             }
@@ -573,6 +599,7 @@ namespace MxBacklight
                 Port port = new Port();
                 port.Interface = g.Key;
                 port.Link = link;
+                link.Notified = WakeForNotification;    // an Easy-Switch press is answered at once, not at the next round
                 if (link.UsagePage == 0xFF43)
                 {
                     port.Slots.Add(NewSlot(0xFF));
@@ -592,6 +619,11 @@ namespace MxBacklight
                 if (!groups.ContainsKey(key)) stale.Add(key);
             }
             foreach (string key in stale) ignored.Remove(key);
+        }
+
+        private void WakeForNotification()
+        {
+            wake.Set();
         }
 
         private static Slot NewSlot(int device)
@@ -642,10 +674,18 @@ namespace MxBacklight
                 s.ReleaseFailures = 0;
                 s.NextReleaseAt = 0;
                 s.BatteryPercent = 0;
+                s.NextOwnCheckAt = 0;
+                s.OwnLightRefused = false;
+                s.SwitchKeysChecked = false;
+                s.SwitchKeysCapable = false;
+                s.OwnLightLogged = false;
+                s.KeysLogged = false;
+                s.HandsOffUntil = 0;
                 s.NextPowerCheckAt = 0;             // first find out whether it is on the cable
                 s.NextPulseAt = 0;                  // then refresh right away, if that power source is to be kept lit
                 Log(string.Format(CultureInfo.InvariantCulture,
                     "found {0} via {1} (backlight feature version {2})", Label(s), t.Transport, t.Version));
+                LookForLeftovers(p, s);
                 PublishStatus();
                 return;
             }
@@ -667,6 +707,23 @@ namespace MxBacklight
                 if (s.OfflineSince < 0) s.OfflineSince = now;
                 s.NextProbeAt = now + (now - s.OfflineSince > OfflineSlowAfterMs ? OfflineRetrySlowMs : OfflineRetryMs);
             }
+        }
+
+        // A keyboard whose own backlight is switched off comes from a hold that was not ended: this
+        // program was stopped hard, or the keyboard went away in the middle of it. Whatever is not held
+        // again right away is undone by the main loop (see Release). Changing nothing here.
+        private void LookForLeftovers(Port p, Slot s)
+        {
+            int error;
+            byte[] config = s.Target.GetConfig(500, 2, out error);
+            if (config == null || config.Length < 3) return;    // asked again at the first refresh or hold
+            s.Config = config;
+            if (config[0] != 0) return;
+            Mark(p, s, Open.OwnLight);
+            // The light test and the keys are only looked at for someone who uses steady light: the
+            // others never had them touched.
+            if (settings.SteadyLight) Mark(p, s, Open.Test | Open.Keys);
+            Log(Label(s) + ": its own backlight is switched off, as a hold that was not ended leaves it. It is switched back on unless the light is held.");
         }
 
         private bool StartsCareful(Port p)
@@ -771,14 +828,14 @@ namespace MxBacklight
             if (!s.SteadyChecked)
             {
                 string why;
-                testOpen.Add(Key(p, s));        // looking for the test already switches the hidden features on
+                Mark(p, s, Open.Test);          // looking for the test already switches the hidden features on
                 int found = s.Target.FindLightTest(out why);
                 if (found < 0)
                 {
                     Trouble(p, s, "no answer about the factory light test", HidppLink.ErrTimeout);
                     return -1;
                 }
-                if (found == 0) testOpen.Remove(Key(p, s));
+                if (found == 0) Unmark(p, s, Open.Test);
                 s.SteadyChecked = true;
                 s.SteadyCapable = found == 1;
                 Log(Label(s) + (s.SteadyCapable
@@ -794,29 +851,18 @@ namespace MxBacklight
         }
 
         // Keeps the light on through the factory light test. The first command switches the light on.
-        // Each repeat changes nothing while the light is on, and brings it back if the keyboard has
-        // switched it off, which it does once when its own timer was running as the hold began.
+        // Then the keyboard's own backlight is switched off, so that its timer has nothing to switch off
+        // at the end of a typing pause, and the Easy-Switch keys come to this program (see the notes in
+        // BacklightTarget). Each repeat changes nothing while the light is on, and brings it back if it
+        // went out anyway. Every OwnCheckEveryMs, and whenever the keyboard turns out to have forgotten
+        // the hidden switch, the own backlight and the keys are looked at again: the keyboard may have
+        // been switched off and on, and another program may have changed them back.
         private void Hold(Port p, Slot s)
         {
             BacklightTarget t = s.Target;
             int error;
-            if (!s.Holding)
-            {
-                // A refresh that was cut short may have left the backlight disabled. The light test does
-                // not need it, but the keyboard should be its usual self once the hold ends.
-                byte[] config = t.GetConfig(700, 2, out error);
-                if (config == null || config.Length < 3)
-                {
-                    Trouble(p, s, "no answer", error);
-                    return;
-                }
-                s.Config = config;
-                if (config[0] == 0 && t.SetConfig(BacklightTarget.BuildSet(config, true, 0xFF), out error))
-                {
-                    Log(Label(s) + ": the backlight was switched off, switched it back on");
-                }
-            }
-            testOpen.Add(Key(p, s));
+            bool starting = !s.Holding;
+            Mark(p, s, Open.Test);
             if (!t.LightTestHold(out error))
             {
                 if (BacklightTarget.Refused(error))
@@ -834,11 +880,12 @@ namespace MxBacklight
                 Trouble(p, s, "the keyboard did not confirm the light test command", error);
                 return;
             }
+            bool rearmed = t.Rearmed;
             double now = HidppLink.NowMs;
             s.Failures = 0;
             s.HoldCommands++;
             s.LastOk = DateTime.Now;
-            if (!s.Holding)
+            if (starting)
             {
                 s.Holding = true;
                 Log(Label(s) + ": holding the light on with the factory light test");
@@ -848,8 +895,159 @@ namespace MxBacklight
             {
                 Log(string.Format(CultureInfo.InvariantCulture, "{0}: still holding the light, {1} commands confirmed", Label(s), s.HoldCommands));
             }
+            if (rearmed && !starting)
+            {
+                Log(Label(s) + ": the keyboard had forgotten the hold (switched off and on, or back from another computer), holding it again");
+            }
+            if (starting || rearmed || now >= s.NextOwnCheckAt)
+            {
+                // At the start, and after the keyboard forgot the hold, changes are expected. Otherwise
+                // a change means that another program was at work.
+                bool expected = starting || rearmed;
+                s.NextOwnCheckAt = now + OwnCheckEveryMs;
+                KeepOwnLightOff(p, s, expected);
+                if (s.Target == null || p.Link.Broken) return;
+                TakeSwitchKeys(p, s, expected);
+                if (s.Target == null || p.Link.Broken) return;
+                now = HidppLink.NowMs;
+            }
             s.NextPulseAt = now + settings.SteadyRepeatSeconds * 1000.0;
             if (now >= s.NextPowerCheckAt) CheckPower(p, s);
+        }
+
+        // The keyboard's own backlight stays off while the light is held, see Hold.
+        private void KeepOwnLightOff(Port p, Slot s, bool expected)
+        {
+            if (s.OwnLightRefused) return;
+            BacklightTarget t = s.Target;
+            bool changed;
+            int error;
+            Mark(p, s, Open.OwnLight);
+            // The own backlight going off may take the light down for a moment: the light test command
+            // right after the write brings it straight back.
+            Action relight = delegate { int ignored; t.LightTestHold(out ignored); };
+            if (!t.SetOwnLight(false, relight, out changed, out error))
+            {
+                s.NextOwnCheckAt = HidppLink.NowMs + 1000;     // no answer: again soon
+                return;
+            }
+            if (error != 0)
+            {
+                s.OwnLightRefused = true;
+                if (!t.OwnLightOff) Unmark(p, s, Open.OwnLight);
+                Log(string.Format(CultureInfo.InvariantCulture,
+                    "{0}: the keyboard refused to switch its own backlight off (error {1}), so the light may dip after typing pauses", Label(s), error));
+                return;
+            }
+            if (!changed) return;
+            if (expected)
+            {
+                if (!s.OwnLightLogged || settings.Verbose)
+                {
+                    s.OwnLightLogged = true;
+                    Log(Label(s) + ": its own backlight is off while the light is held, so that its timer has nothing to switch off");
+                }
+                return;
+            }
+            s.OwnLightChanges++;
+            if (s.OwnLightChanges <= ChangesLogged)
+            {
+                Log(Label(s) + ": something switched its own backlight on again during the hold, switched it off"
+                    + (s.OwnLightChanges == ChangesLogged ? " (counted from now on, not logged)" : ""));
+            }
+        }
+
+        // The Easy-Switch keys come to this program while the light is held, see BacklightTarget.
+        private void TakeSwitchKeys(Port p, Slot s, bool expected)
+        {
+            BacklightTarget t = s.Target;
+            int error;
+            bool changed;
+            if (!settings.HandleEasySwitchKeys)
+            {
+                if (t.SwitchKeysDiverted && t.DivertSwitchKeys(false, out changed, out error)) Unmark(p, s, Open.Keys);
+                return;
+            }
+            if (!s.SwitchKeysChecked)
+            {
+                string why;
+                int found = t.FindEasySwitch(out why);
+                if (found < 0)
+                {
+                    s.NextOwnCheckAt = HidppLink.NowMs + 1000;
+                    return;
+                }
+                s.SwitchKeysChecked = true;
+                s.SwitchKeysCapable = found == 1;
+                if (!s.SwitchKeysCapable)
+                {
+                    Log(Label(s) + ": its Easy-Switch keys stay with the keyboard (" + why
+                        + "). If it changes computers while the light is held, the light stays on over there.");
+                    return;
+                }
+            }
+            if (!s.SwitchKeysCapable) return;
+            Mark(p, s, Open.Keys);
+            if (!t.DivertSwitchKeys(true, out changed, out error))
+            {
+                s.NextOwnCheckAt = HidppLink.NowMs + 1000;
+                return;
+            }
+            if (error != 0)
+            {
+                s.SwitchKeysCapable = false;
+                int ignored;
+                if (t.DivertSwitchKeys(false, out changed, out ignored) && !t.SwitchKeysDiverted) Unmark(p, s, Open.Keys);
+                Log(string.Format(CultureInfo.InvariantCulture,
+                    "{0}: the keyboard refused to hand over its Easy-Switch keys (error {1}), they stay with the keyboard", Label(s), error));
+                PublishStatus();
+                return;
+            }
+            if (!changed) return;
+            PublishStatus();
+            if (expected)
+            {
+                if (!s.KeysLogged || settings.Verbose)
+                {
+                    s.KeysLogged = true;
+                    Log(Label(s) + ": its Easy-Switch keys come to this app while the light is held");
+                }
+                return;
+            }
+            s.SwitchKeysChanges++;
+            if (s.SwitchKeysChanges <= ChangesLogged)
+            {
+                Log(Label(s) + ": something gave the Easy-Switch keys back to the keyboard during the hold, took them again"
+                    + (s.SwitchKeysChanges == ChangesLogged ? " (counted from now on, not logged)" : ""));
+            }
+        }
+
+        // An Easy-Switch key was pressed while the keys were with this program. The light is handed back
+        // and the keys given back first, so that the keyboard arrives over there as it would without
+        // this program. Then it is told to change over, as the key would have done.
+        private void EasySwitch(Port p, Slot s, int host)
+        {
+            BacklightTarget t = s.Target;
+            s.SwitchPresses++;
+            Log(string.Format(CultureInfo.InvariantCulture,
+                "{0}: Easy-Switch key {1} pressed, handing the light back and changing over to computer {1}", Label(s), host + 1));
+            s.HandsOffUntil = HidppLink.NowMs + HandsOffMs;
+            for (int i = 0; i < 2 && s.Target != null && !p.Link.Broken && NeedsRelease(p, s); i++)
+            {
+                s.NextReleaseAt = 0;
+                Release(p, s, "Easy-Switch key " + (host + 1));
+            }
+            if (p.Link.Broken) return;
+            int error;
+            bool changed;
+            // Whatever did not work above, the keys have to work over there.
+            if (t.SwitchKeysDiverted) t.DivertSwitchKeys(false, out changed, out error);
+            if (!t.SwitchHost(host))
+            {
+                Log(Label(s) + ": could not tell the keyboard to change computers. Pressing the key again works: it is the keyboard's own again for a few seconds.");
+            }
+            s.NextPulseAt = s.HandsOffUntil;
+            PublishStatus();
         }
 
         private static string Key(Port p, Slot s)
@@ -857,15 +1055,42 @@ namespace MxBacklight
             return p.Interface + "#" + s.Device.ToString(CultureInfo.InvariantCulture);
         }
 
-        // True while this keyboard has, or may have, something of the light test switched on.
-        private bool NeedsRelease(Port p, Slot s)
+        private void Mark(Port p, Slot s, Open what)
         {
-            return s.Target != null && (s.Holding || s.Target.LightTestArmed || testOpen.Contains(Key(p, s)));
+            string key = Key(p, s);
+            Open was;
+            open.TryGetValue(key, out was);
+            open[key] = was | what;
         }
 
-        // Ends the light test on this keyboard, which hands the backlight back to it. A light must not
-        // stay on because an answer got lost, so only the keyboard's confirmation counts: until then
-        // the main loop calls this again, and a keyboard that went away is asked when it is back.
+        private void Unmark(Port p, Slot s, Open what)
+        {
+            string key = Key(p, s);
+            Open was;
+            if (!open.TryGetValue(key, out was)) return;
+            was &= ~what;
+            if (was == Open.None) open.Remove(key);
+            else open[key] = was;
+        }
+
+        private bool IsOpen(Port p, Slot s, Open what)
+        {
+            Open was;
+            return open.TryGetValue(Key(p, s), out was) && (was & what) != 0;
+        }
+
+        // True while this keyboard has, or may have, something of a hold switched in it.
+        private bool NeedsRelease(Port p, Slot s)
+        {
+            BacklightTarget t = s.Target;
+            return t != null && (s.Holding || t.LightTestArmed || t.OwnLightOff || t.SwitchKeysDiverted || open.ContainsKey(Key(p, s)));
+        }
+
+        // Hands the backlight back to the keyboard: its own backlight on again, then the light test
+        // ended, so that the test holds the light until the keyboard's own light is back and nothing goes
+        // dark in between. And the Easy-Switch keys given back. Nothing may stay switched because an
+        // answer got lost, so only the keyboard's confirmation counts: until then the main loop calls
+        // this again, and a keyboard that went away is asked when it is back.
         private void Release(Port p, Slot s, string why)
         {
             BacklightTarget t = s.Target;
@@ -878,27 +1103,100 @@ namespace MxBacklight
             s.NextPulseAt = 0;
             if (p.Link.Broken || HidppLink.NowMs < s.NextReleaseAt) return;
             int error = 0;
-            bool ended;
-            if (t.LightTestArmed)
+            bool done = true;
+            List<string> did = new List<string>();
+
+            if (t.OwnLightOff || IsOpen(p, s, Open.OwnLight))
             {
-                ended = t.LightTestRelease(out error);
+                bool changed;
+                int ownError;
+                if (t.SetOwnLight(true, null, out changed, out ownError))
+                {
+                    Unmark(p, s, Open.OwnLight);
+                    if (ownError != 0)
+                    {
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "{0}: the keyboard refused to switch its own backlight back on ({1}, error {2})", Label(s), why, ownError));
+                    }
+                    else if (changed) did.Add("own backlight on again");
+                }
+                else
+                {
+                    done = false;
+                    error = ownError;
+                }
             }
-            else
+
+            if (done && (t.LightTestArmed || IsOpen(p, s, Open.Test)))
             {
-                // Left over from before this keyboard was last lost: find its light test again to end it.
-                string ignoredWhy;
-                int found = t.FindLightTest(out ignoredWhy);
-                if (found < 0) error = HidppLink.ErrTimeout;
-                ended = found == 0 || (found > 0 && t.LightTestRelease(out error));
+                bool ended;
+                bool had = true;
+                int testError = 0;
+                if (t.LightTestArmed)
+                {
+                    ended = t.LightTestRelease(out testError);
+                }
+                else
+                {
+                    // Left over from before this keyboard was last lost: find its light test again to end it.
+                    string ignoredWhy;
+                    int found = t.FindLightTest(out ignoredWhy);
+                    if (found < 0) testError = HidppLink.ErrTimeout;
+                    had = found > 0;
+                    ended = found == 0 || (found > 0 && t.LightTestRelease(out testError));
+                }
+                if (ended)
+                {
+                    Unmark(p, s, Open.Test);
+                    if (testError != 0)
+                    {
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "{0}: the keyboard refused to end the light test ({1}, error {2}). Switching the keyboard off and on ends it.",
+                            Label(s), why, testError));
+                    }
+                    else if (had) did.Add("light test ended");
+                }
+                else
+                {
+                    done = false;
+                    error = testError;
+                }
             }
-            if (ended)
+
+            // The keys whatever happened above: they must work in any case.
+            if (t.SwitchKeysDiverted || IsOpen(p, s, Open.Keys))
             {
-                testOpen.Remove(Key(p, s));
+                bool given;
+                bool changed = false;
+                int keysError = 0;
+                if (t.SwitchKeysKnown)
+                {
+                    given = t.DivertSwitchKeys(false, out changed, out keysError);
+                }
+                else
+                {
+                    string ignoredWhy;
+                    int found = t.FindEasySwitch(out ignoredWhy);
+                    if (found < 0) keysError = HidppLink.ErrTimeout;
+                    given = found == 0 || (found > 0 && t.DivertSwitchKeys(false, out changed, out keysError));
+                }
+                if (given)
+                {
+                    Unmark(p, s, Open.Keys);
+                    if (changed) did.Add("Easy-Switch keys back with the keyboard");
+                    PublishStatus();
+                }
+                else
+                {
+                    done = false;
+                    if (error == 0) error = keysError;
+                }
+            }
+
+            if (done)
+            {
                 s.ReleaseFailures = 0;
-                Log(error == 0 ? Label(s) + ": light test ended (" + why + ")"
-                    : string.Format(CultureInfo.InvariantCulture,
-                        "{0}: the keyboard refused to end the light test ({1}, error {2}). Switching the keyboard off and on ends it.",
-                        Label(s), why, error));
+                if (did.Count > 0) Log(Label(s) + ": " + string.Join(", ", did.ToArray()) + " (" + why + ")");
                 return;
             }
             s.ReleaseFailures++;
@@ -907,12 +1205,12 @@ namespace MxBacklight
             if (s.ReleaseFailures == 1)
             {
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "{0}: the keyboard did not confirm the end of the light test ({1}, error {2}), trying again. Switching the keyboard off and on also ends it.",
+                    "{0}: the keyboard did not confirm that it has its light back ({1}, error {2}), trying again. Switching the keyboard off and on ends the light test.",
                     Label(s), why, error));
             }
             else if (s.ReleaseFailures >= 3)
             {
-                Log(Label(s) + " stopped answering, looking for it again. Its light test is ended as soon as it is back.");
+                Log(Label(s) + " stopped answering, looking for it again. Its light is handed back as soon as it is back.");
                 Forget(s);
                 PublishStatus();
             }
@@ -1186,11 +1484,14 @@ namespace MxBacklight
             PublishStatus();
         }
 
-        // Battery notifications of the keyboards, and "a device connected" notifications of receivers.
+        // Battery notifications and Easy-Switch presses of the keyboards, and "a device connected"
+        // notifications of receivers.
         private void ReadNotifications(Port p)
         {
             p.Link.StashPending();
             HidReport[] reports = p.Link.TakeOthers();
+            Slot pressedOn = null;
+            int pressedHost = -1;
             foreach (HidReport report in reports)
             {
                 byte[] b = report.Data;
@@ -1213,8 +1514,19 @@ namespace MxBacklight
                         SetPower(s, BacklightTarget.IsExternalPower(b[6]));
                         SetBattery(s, BacklightTarget.BatteryPercent(s.Target.BatteryFeature, b[4], b[5]));
                     }
+                    else if (pressedOn == null && (s.Target.SwitchKeysDiverted || IsOpen(p, s, Open.Keys)))
+                    {
+                        // Only one press is acted on: the keyboard is leaving.
+                        int host = s.Target.SwitchKeyPressed(b);
+                        if (host >= 0)
+                        {
+                            pressedOn = s;
+                            pressedHost = host;
+                        }
+                    }
                 }
             }
+            if (pressedOn != null && pressedOn.Target != null && !p.Link.Broken) EasySwitch(p, pressedOn, pressedHost);
         }
 
         private void LogStats()
@@ -1228,6 +1540,12 @@ namespace MxBacklight
                     Log(string.Format(CultureInfo.InvariantCulture,
                         "{0}: {1} refreshes so far, {2} repeated, {3} postponed, {4} light test commands, {5} failed, {6} style, {7}",
                         Label(s), s.Refreshes, s.Repeated, s.Postponed, s.HoldCommands, s.TotalFailures, s.Careful ? "careful" : "tight", Plan(s)));
+                    if (s.SwitchPresses + s.OwnLightChanges + s.SwitchKeysChanges > 0)
+                    {
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "{0}: {1} Easy-Switch presses handed over; changed back by something else during a hold: own backlight {2} times, Easy-Switch keys {3} times",
+                            Label(s), s.SwitchPresses, s.OwnLightChanges, s.SwitchKeysChanges));
+                    }
                 }
             }
         }
@@ -1247,6 +1565,7 @@ namespace MxBacklight
                     k.ExternalPower = s.External;
                     k.Refreshing = Wanted(s);
                     k.Holding = s.Holding;
+                    k.SwitchKeys = s.Target.SwitchKeysDiverted;
                     k.BatteryLow = BatteryLow(s);
                     k.IntervalSeconds = IntervalMs(s) / 1000.0;
                     k.Careful = s.Careful;
@@ -1259,7 +1578,8 @@ namespace MxBacklight
             lock (statusLock) { status = list.ToArray(); }
         }
 
-        // Leaves every keyboard with its backlight enabled and its light test ended, then lets go of the devices.
+        // Leaves every keyboard with its backlight enabled, its light test ended and its keys its own,
+        // then lets go of the devices.
         private void Shutdown()
         {
             foreach (Port p in ports.ToArray())
@@ -1287,10 +1607,11 @@ namespace MxBacklight
                 try { p.Link.Dispose(); } catch { }
             }
             ports.Clear();
-            if (testOpen.Count > 0)
+            if (open.Count > 0)
             {
-                Log("a keyboard may still have its light test on. Switching that keyboard off and on ends it.");
-                testOpen.Clear();
+                Log("a keyboard may still have its light test on, its own backlight off or its Easy-Switch keys with this app. "
+                    + "Switching that keyboard off and on ends the test and gives the keys back; the next start of this app switches its backlight back on.");
+                open.Clear();
             }
             lock (statusLock) { status = new KeyboardStatus[0]; }
             Log("engine stopped");
