@@ -126,8 +126,8 @@ GapMs = 0
 # Effect that is sent when the light is switched back on. 255 = leave it as it is, 0 = static.
 Effect = 255
 
-# Stop refreshing after this many minutes without any mouse or keyboard input on this PC,
-# and start again at the next input. 0 = never stop.
+# Let the light go after this many minutes without any mouse or keyboard input on this PC,
+# and take it back at the next input. 0 = never.
 IdlePauseMinutes = 0
 
 # Let the light go while Windows is locked, and take it back at the unlock. A key press still

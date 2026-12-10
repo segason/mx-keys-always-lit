@@ -19,6 +19,12 @@ Notes for Claude Code, and for anyone else who changes this program. Read `READM
   %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /out:bin\MxKeysAlwaysLit.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\Hidpp.cs src\Backlight.cs src\Keeper.cs src\Program.cs
   ```
 
+- Without Windows, for example in a cloud session, Mono's compiler can check that the code still compiles as C# 5 (on Ubuntu: `apt-get install mono-mcs libmono-system-windows-forms4.0-cil`). This does not replace the build on Windows, and nothing there can reach a keyboard:
+
+  ```
+  mcs -langversion:5 -target:winexe -out:/tmp/MxKeysAlwaysLit.exe -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll src/Hidpp.cs src/Backlight.cs src/Keeper.cs src/Program.cs
+  ```
+
 - Only one copy of the program runs at a time. Its settings (`MxKeysAlwaysLit.ini`) and its log (`MxKeysAlwaysLit.log`) sit next to the exe.
 
 ## Rules for talking to the keyboard
@@ -39,4 +45,4 @@ Steady light uses two engineering features that Logitech does not document: `0x1
 
 ## Not known yet
 
-Receivers (Logi Bolt, Unifying) with a backlit keyboard, other keyboards, how long a charge lasts with steady light, and a keyboard moved by Logi Flow to a computer that does not run the program. Flow between two computers that both run it works: Flow changes computers without the program seeing it, and the program where the keyboard arrives takes the hold over. See "Tested and not tested" in the README.
+Receivers (Logi Bolt, Unifying) with a backlit keyboard, other keyboards, how long a charge lasts with steady light, a keyboard that goes out of range while the light is held, and a keyboard moved by Logi Flow to a computer that does not run the program. Flow between two computers that both run it works: Flow changes computers without the program seeing it, and the program where the keyboard arrives takes the hold over. See "Tested and not tested" in the README.

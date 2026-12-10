@@ -49,7 +49,7 @@ namespace MxBacklight
         /// </summary>
         public bool HandleEasySwitchKeys = true;
 
-        /// <summary>Stop refreshing after this many minutes without input on this PC. 0 = never stop.</summary>
+        /// <summary>Let the light go after this many minutes without input on this PC, and take it back at the next input. 0 = never.</summary>
         public int IdlePauseMinutes = 0;
 
         /// <summary>Let the light go while Windows is locked, and take it back at the unlock.</summary>
