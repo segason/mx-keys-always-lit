@@ -1,6 +1,6 @@
 # Animations: design
 
-Date: 2026-12-09. Target: version 1.3. Status: draft, written with the owner, for review.
+Date: 2026-12-09. Target: version 1.3. Status: written with the owner, for the owner's approval.
 
 ## Intent
 
@@ -74,6 +74,12 @@ These would make it a failure even if it worked:
 2. **In the engine, animations written by the owner in the settings file** as step lists. More flexible, more to validate and explain. Left for later; approach 1 keeps the steps as data so this can be added without redesign.
 3. **A separate animation program.** Rejected: two programs would fight over the same light test and hidden switch, which the program's rules about one owner and late answers exist to prevent.
 
+## Decided by the owner
+
+- Software only: nothing on the keyboard is opened or changed.
+- Approach 1: a fixed set of animations in the engine.
+- The away cycle goes on when the display goes off, up to `AwayMaxMinutes`. On the owner's laptop the display goes off 30 s after a lock, so an away cycle that ended there would play for 30 s at most. The program never keeps the PC awake for an animation.
+
 ## The design
 
 ### What happens when
@@ -83,9 +89,9 @@ These would make it a failure even if it worked:
 | At the PC | As today: refreshed or held, per the existing settings. |
 | Windows locks (`AwayWhenLocked`), or no input for `AwayAfterMinutes` | The away cycle starts, instead of the pause that `PauseWhenLocked` or `IdlePauseMinutes` would cause. |
 | Input again, unlock, or the display coming back on | The away cycle ends at once. The display coming back on counts as somebody being back, in case Windows does not report input on the lock screen (Unknown 4). If Windows is still locked, the light then does what `PauseWhenLocked` says until the unlock, so the password is typed in the keyboard's own light. The away cycle starts again only at the next lock or idle time. |
-| Display goes off | The goodbye plays (if `GoodbyeAnimation`), then the light goes as today, unless Windows is about to sleep (see below). Whether a running away cycle ends here is the open question below. |
-| The away cycle has run for `AwayMaxMinutes` | The goodbye, then the light goes until the next input. This is for a display that never goes off (unlocked, on the charger, on the owner's laptop). |
-| Windows is about to sleep right after the display goes off (lid closed on battery, or the sleep timer due together with the display timer) | No goodbye: the release comes first, so that a laptop that stops the program in the middle of an animation cannot leave a frame lit all night. |
+| Display goes off | A running away cycle goes on (decided by the owner): with the display off it still ends as the other rows say. Otherwise the goodbye plays (if `GoodbyeAnimation`), then the light goes as today, unless Windows is about to sleep (see below). |
+| The away cycle has run for `AwayMaxMinutes` | The goodbye, then the light goes until the next input, and after that for as long as today's pause rules say (Windows locked, display off). |
+| Windows is about to sleep: the lid is closed on battery, or the sleep timeout of the power plan is about to run out (on the owner's laptop: 3 minutes without input, on battery) | No goodbye, and a running away cycle ends: the release comes first, so that a laptop that stops the program in the middle of an animation cannot leave a frame lit all night. For the sleep timeout, the away cycle ends a few seconds before it runs out, so that the release does not depend on Windows announcing the sleep in time (Unknown 5). |
 | PC goes to sleep, shuts down, signs out; program exits | No goodbye. The release keeps its full time budget, as today. |
 | A keyboard connects while the program runs | Hello or arrival (see Unknowns), then the normal light. Only while the display is on: a keyboard that connects while the display is off, or while the laptop sleeps, gets its animation when the display comes on, if that is within 2 minutes. Not for keyboards found in the program's first scan after it starts. |
 | Battery at 10 % or below, power source not kept lit, Pause | No animations, as no light is kept today. |
@@ -137,21 +143,12 @@ The menu switch **Animations** explains, every time before it switches them on, 
 ### Logging and checks
 
 - One log line when an animation starts and when it ends, with its name and the reason. The check script reads these lines.
-- `tests\engine-check.ps1` gains checks, each read back through its second connection: with animations off, everything as before; the away cycle starts at lock and ends at unlock, with the right state after, with and without steady light; the goodbye at display off, then the light let go; hello or arrival when a keyboard is found, and waiting while the display is off; the away cycle ends after `AwayMaxMinutes` with the goodbye, and when the display comes back on; during the away cycle the Easy-Switch keys are with the program and are given back after it, also without steady light; a frame left lit on a keyboard that is found is cleared when animations or steady light is on, and left alone when both are off; no animations at low battery; the built-in tables keep the flash rule. Every run still ends with `0 failed, 0 engine complaints`.
+- `tests\engine-check.ps1` gains checks, each read back through its second connection: with animations off, everything as before; the away cycle starts at lock and ends at unlock, with the right state after, with and without steady light; the goodbye at display off when no away cycle runs, then the light let go; hello or arrival when a keyboard is found, and waiting while the display is off; the away cycle goes on when the display goes off, ends after `AwayMaxMinutes` with the goodbye, and ends when the display comes back on; during the away cycle the Easy-Switch keys are with the program and are given back after it, also without steady light; a frame left lit on a keyboard that is found is cleared when animations or steady light is on, and left alone when both are off; no animations at low battery; the built-in tables keep the flash rule. Every run still ends with `0 failed, 0 engine complaints`.
 - By eye, with short guided steps for the owner: each animation's look; the end of an animation into a hold (no dip); arrival on both laptops, by Easy-Switch and by Logi Flow; the goodbye at display off.
 
 ### Documents
 
 README: a section on animations (what to expect, prices, the settings rows), the light map and the flash rule under How it works, Tested and not tested, and 1.3 under Versions. CLAUDE.md: the light map, and that animations follow the same rules as steady light.
-
-## Open question for the owner
-
-**Does the away cycle go on when the display goes off?** On the owner's laptop the display goes off 30 s after Windows locks, so an away cycle that ends there plays for 30 s at most, mostly while the owner walks away.
-
-1. **It goes on with the display off** (proposed). It ends at input, at the unlock, when the display comes back on, after `AwayMaxMinutes` (with the goodbye), or when Windows goes to sleep (on battery 3 minutes after the last input on the owner's laptop, with the release first and no goodbye). The program never keeps the PC awake for an animation.
-2. **It ends when the display goes off,** with the goodbye. To see more of it, the owner lengthens how long Windows keeps the display on after locking (a hidden power setting, which the README would explain).
-
-When no away cycle runs, the display going off brings the goodbye either way.
 
 ## Unknowns to measure first
 
@@ -161,7 +158,7 @@ With the owner, before the engine work:
 2. Whether lighting the battery light changes the keyboard's own brightness through the light sensor next to it.
 3. How many frames per second hold up over Bluetooth with an answer for each, and how late the first frame is when the keyboard was idle.
 4. Whether Windows reports input on the lock screen to `GetLastInputInfo`. If not, input on the lock screen ends the away cycle only by turning the display back on; while the display is still on, the cycle goes on during the password until the unlock.
-5. On a laptop with modern standby: how long the program keeps running after the display goes off (after a lock, after the idle timer, after closing the lid), and whether it gets the Suspend event before Windows stops it. The check script calls `Keeper.Sleep` directly, so this has never been seen. This decides when the goodbye is safe.
+5. On a laptop with modern standby: how long the program keeps running after the display goes off (after a lock, after the idle timer, after closing the lid), and whether it gets the Suspend event before Windows stops it. The check script calls `Keeper.Sleep` directly, so this has never been seen. This decides how early the away cycle must end before a sleep, and when the goodbye is safe.
 
 The owner's laptop, read with `powercfg` on 2026-12-09 (the other laptop not yet): modern standby; the display goes off 30 s after locking, on the charger and on battery; on battery the display goes off and the laptop sleeps after 3 minutes without input; on the charger neither; closing the lid sleeps it on battery and does nothing on the charger.
 
@@ -171,16 +168,16 @@ A throwaway script, like the look test of 2026-12-09 (a second connection, with 
 
 ## Left to the builder
 
-The code structure inside the engine, names, log texts, menu texts, the exact frame tables (from the try-out), the cycle order, how the check script makes a keyboard "connect" for the hello and arrival checks, how `0x1D4B` is read, and how the program tells that Windows is about to sleep right after the display goes off (for example the lid switch notification, and the display and sleep timeouts of the power plan).
+The code structure inside the engine, names, log texts, menu texts, the exact frame tables (from the try-out), the cycle order, how the check script makes a keyboard "connect" for the hello and arrival checks, how `0x1D4B` is read, how the program tells that Windows is about to sleep (for example the lid switch notification, and the sleep timeout of the power plan against the time without input), and how many seconds before the sleep timeout the away cycle ends (from Unknown 5).
 
 ## Calls made in writing this, for the owner to check
 
 - With animations on, being away replaces the pause at lock and idle; input on the lock screen, or the display coming back on, brings back the plain locked behaviour so the password is typed in the keyboard's own light.
-- The away cycle ends after `AwayMaxMinutes` (15) at the latest.
-- No goodbye at sleep, shutdown, sign-out or exit, and none when Windows is about to sleep right after the display goes off: a clean release always comes first. So on battery there is no goodbye when the lid is closed.
+- No goodbye at sleep, shutdown, sign-out or exit, and none when Windows is about to sleep: a clean release always comes first. So on battery there is no goodbye when the lid is closed, and the away cycle ends without one a few seconds before the laptop's own sleep.
 - Hello and arrival only while the display is on; otherwise when it comes on, within 2 minutes. No hello when the program itself starts.
 - The Easy-Switch keys come to the program during the away cycle, also without steady light. Leftover frames are cleared on every keyboard found when animations or steady light is on; with both off, as in 1.2.
+- Animations follow the existing `KeepLitOnCable` and `KeepLitOnBattery` switches, which are about the keyboard's power source: none on a power source that is not kept lit.
 - Red is lit for at most about a second at a time.
 - The Animations switch asks before it switches on, every time, like steady light.
-- Defaults: animations off; 30 seconds per animation in the cycle.
+- Defaults: animations off; 30 seconds per animation in the cycle; the away cycle ends after 15 minutes at the latest.
 - The flash rule: backlight switch-ons at least 400 ms apart; pulsing at 2 per second or slower.
