@@ -451,12 +451,21 @@ namespace MxBacklight
         /// </summary>
         public bool LightTestShow(byte[] lights, out int error)
         {
+            return LightTestShow(lights, 700, out error);
+        }
+
+        /// <summary>
+        /// LightTestShow with a longer wait for the answer: the first frame of an animation goes out while the radio
+        /// may still be in its slow rhythm, and a resend after 0.7 s can share a radio slot with the first send.
+        /// </summary>
+        public bool LightTestShow(byte[] lights, int waitMs, out int error)
+        {
             error = NoBacklight;
             Rearmed = false;
             if (hiddenIndex <= 0 || lightTestIndex <= 0) return false;
             byte[] frame = Masked(lights);
             if (!hiddenOn && !SwitchHidden(true, out error)) return false;
-            byte[] r = CallFeature(lightTestIndex, 2, frame, 700, 2, false, out error);
+            byte[] r = CallFeature(lightTestIndex, 2, frame, waitMs, 2, false, out error);
             if (r == null && error == NotAllowed)
             {
                 // The keyboard has forgotten the switch, as it does when it is switched off and on,
@@ -464,11 +473,26 @@ namespace MxBacklight
                 hiddenOn = false;
                 Rearmed = true;
                 if (!SwitchHidden(true, out error)) return false;
-                r = CallFeature(lightTestIndex, 2, frame, 700, 2, false, out error);
+                r = CallFeature(lightTestIndex, 2, frame, waitMs, 2, false, out error);
             }
             if (r == null) return false;
             LightTestOn = true;
             return true;
+        }
+
+        /// <summary>
+        /// Reads the light test's state (function 1), which changes nothing, once. The keyboard's radio dozes off some
+        /// 20 ms after an exchange and then takes 0.35 to 1.4 s to hear the next command; while an animation plays,
+        /// these reads keep it awake between the frames. True when the keyboard answered, also with an error code
+        /// (with the hidden switch off it answers 5): an answer is an exchange all the same.
+        /// </summary>
+        public bool LightTestPing(int waitMs, out int error)
+        {
+            error = NoBacklight;
+            if (lightTestIndex <= 0) return false;
+            Link.StashPending();
+            byte[] r = CallFeature(lightTestIndex, 1, null, waitMs, 1, false, out error);
+            return r != null || (error > 0 && error < 0x100);
         }
 
         // Only the lights the keyboard listed; before the list is known, only the light map.
@@ -617,10 +641,11 @@ namespace MxBacklight
             return true;
         }
 
-        /// <summary>True for an error code that the keyboard itself answered with, other than "busy".</summary>
+        /// <summary>True for an error code that the keyboard itself answered with, other than "busy". Codes from 0x100 on
+        /// come from a receiver (HID++ 1.0, see HidppLink.Receive): 0x109, for one, says the keyboard is out of reach.</summary>
         public static bool Refused(int error)
         {
-            return error > 0 && error != Busy;
+            return error > 0 && error < 0x100 && error != Busy;
         }
 
         // ---- the keyboard's own backlight during a hold -----------------------------------

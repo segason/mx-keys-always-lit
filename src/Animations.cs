@@ -498,5 +498,61 @@ namespace MxBacklight
             why = "no sign that it comes from another computer";
             return Welcome.Hello;
         }
+
+        /// <summary>A keyboard found again after at least this long away has connected; a shorter gap is a hiccup.</summary>
+        public const double QuietMs = 5000;
+
+        /// <summary>
+        /// Whether a keyboard that was just found has connected, so that D1 decides what plays. Over Bluetooth the
+        /// interface comes and goes with the keyboard: a first find on a new interface is a connect, but not on one
+        /// listed when the engine started, where the keyboard was already there. A receiver stays listed, so there,
+        /// and on a Bluetooth interface that stayed listed, only a find after QuietMs away counts.
+        /// </summary>
+        /// <param name="bluetooth">The keyboard is on its own Bluetooth interface, not behind a receiver.</param>
+        /// <param name="listedAtStart">Its interface was listed in the engine's first scan.</param>
+        /// <param name="foundBefore">This program had found the keyboard on this interface or receiver slot before.</param>
+        /// <param name="goneMs">How long it was away: since it was lost, or since the first probe that did not find it;
+        /// below 0 when it was not away.</param>
+        public static bool IsConnect(bool bluetooth, bool listedAtStart, bool foundBefore, double goneMs)
+        {
+            if (foundBefore || !bluetooth) return goneMs >= QuietMs;
+            return !listedAtStart;
+        }
+    }
+
+    // D2 and D3: the away animations end shortly before Windows sleeps, and on battery before the display goes off,
+    // because Windows may stop the program then. Nothing plays into a sleep.
+    public static class SleepComing
+    {
+        /// <summary>How long before the sleep or the display timeout the away animations end.</summary>
+        public const double MarginSeconds = 10;
+
+        /// <summary>A lid closed for longer than this without a sleep belongs to a laptop that works closed, on a dock.</summary>
+        public const double LidWindowSeconds = 60;
+
+        /// <summary>
+        /// Why Windows is about to sleep or switch the display off, or null when it is not.
+        /// </summary>
+        /// <param name="lidClosedFor">Seconds since the lid was closed; below 0 when it is open, or was closed before the
+        /// program started.</param>
+        /// <param name="lidAction">What closing the lid does on the power source in use: 0 nothing, above 0 sleep, hibernate
+        /// or shut down; below 0 not known.</param>
+        /// <param name="sleepSeconds">Windows' sleep timeout on the power source in use: 0 never, below 0 not known.</param>
+        /// <param name="displaySeconds">On battery, the display timeout that applies now (the locked one while locked);
+        /// below 0 on the charger, 0 never.</param>
+        /// <param name="idleSeconds">Since the last input on this PC.</param>
+        public static string Why(double lidClosedFor, int lidAction, int sleepSeconds, int displaySeconds, double idleSeconds)
+        {
+            if (lidClosedFor >= 0 && lidClosedFor < LidWindowSeconds && lidAction > 0) return "the lid is closed";
+            if (sleepSeconds > 0 && idleSeconds >= sleepSeconds - MarginSeconds)
+            {
+                return "Windows sleeps in " + Math.Max(0, (int)(sleepSeconds - idleSeconds)).ToString(CultureInfo.InvariantCulture) + " s";
+            }
+            if (displaySeconds > 0 && idleSeconds >= displaySeconds - MarginSeconds)
+            {
+                return "the display goes off in " + Math.Max(0, (int)(displaySeconds - idleSeconds)).ToString(CultureInfo.InvariantCulture) + " s, on battery";
+            }
+            return null;
+        }
     }
 }

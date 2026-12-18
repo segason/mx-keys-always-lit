@@ -232,4 +232,4 @@ Task 8 can write D1 as a function of these facts (handed away, a leftover, secon
 
 **D2** = 10 (`SleepMarginSeconds`). Not measured; the plan's default.
 
-**D3** = yes. Not measured; yes is the safe side. On battery the away cycle then also ends before the display timeout, with the goodbye, so that Windows cannot stop the program in the middle of a frame and leave the light test lit while the PC sleeps. What it costs: on battery, while locked, the display goes off after 30 s, so the away cycle ends after about 20 s. On the charger nothing changes. Measuring steps f to h on the laptop that runs on battery can lift this.
+**D3** = yes. Not measured; yes is the safe side. On battery the away cycle then also ends before the display timeout, without the goodbye (as before a sleep: the program treats it as "sleep coming"), so that Windows cannot stop the program in the middle of a frame and leave the light test lit while the PC sleeps. What it costs: on battery, while locked, the display goes off after 30 s, so the away cycle ends after about 20 s. On the charger nothing changes. Measuring steps f to h on the laptop that runs on battery can lift this.

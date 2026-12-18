@@ -205,6 +205,38 @@ try {
     Check 'connect, alone' (Welcome-Of $false $false -1 -1) $HELLO
     Check 'connect, alone, long after a wake' (Welcome-Of $false $false 3600 -1) $HELLO
 
+    # Whether a find is a connect at all. Bluetooth, listed in the engine's first scan, found before, gone for ms.
+    $cr = [MxBacklight.ConnectRule]
+    Check 'is connect, Bluetooth, new interface' ([string]$cr::IsConnect($true, $false, $false, -1)) 'True'
+    Check 'is connect, Bluetooth, listed at the start, found late' ([string]$cr::IsConnect($true, $true, $false, 12000)) 'False'
+    Check 'is connect, Bluetooth, hiccup' ([string]$cr::IsConnect($true, $false, $true, 2000)) 'False'
+    Check 'is connect, Bluetooth, gone 6 s on a kept interface' ([string]$cr::IsConnect($true, $false, $true, 6000)) 'True'
+    Check 'is connect, receiver, found at the start' ([string]$cr::IsConnect($false, $true, $false, -1)) 'False'
+    Check 'is connect, receiver, gone 3 s' ([string]$cr::IsConnect($false, $true, $true, 3000)) 'False'
+    Check 'is connect, receiver, gone 5 s' ([string]$cr::IsConnect($false, $true, $true, 5000)) 'True'
+    Check 'is connect, receiver, never found, then found after 60 s' ([string]$cr::IsConnect($false, $true, $false, 60000)) 'True'
+
+    # Whether Windows is about to sleep (D2, D3). Seconds since the lid closed (below 0: open, or closed
+    # since before the program started), lid action, sleep timeout, display timeout on battery (-1: on the
+    # charger), idle seconds. A lid closed for longer than a minute does not count: the laptop is docked.
+    function Soon([double]$lidFor, [int]$lid, [int]$sleep, [int]$display, [double]$idle) {
+        $w = [MxBacklight.SleepComing]::Why($lidFor, $lid, $sleep, $display, $idle)
+        if ($null -eq $w) { return 'no' }
+        return $w
+    }
+    Check 'sleep coming, the lid just closed' (Soon 5 1 0 -1 0) 'the lid is closed'
+    Check 'sleep coming, the lid closed 2 min ago (docked)' (Soon 120 1 0 -1 0) 'no'
+    Check 'sleep coming, the lid closed, closing does nothing' (Soon 5 0 0 -1 0) 'no'
+    Check 'sleep coming, the lid open' (Soon -1 1 0 -1 0) 'no'
+    Check 'sleep coming, 10 s before the sleep timeout' (Soon -1 1 180 -1 170) 'Windows sleeps in 10 s'
+    Check 'sleep coming, 11 s before the sleep timeout' (Soon -1 1 180 -1 169) 'no'
+    Check 'sleep coming, past the sleep timeout' (Soon -1 1 180 -1 400) 'Windows sleeps in 0 s'
+    Check 'sleep coming, sleep never' (Soon -1 1 0 -1 5000) 'no'
+    Check 'sleep coming, sleep timeout unknown' (Soon -1 1 -1 -1 5000) 'no'
+    Check 'sleep coming, on battery, 10 s before the display goes off' (Soon -1 1 600 30 20) 'the display goes off in 10 s, on battery'
+    Check 'sleep coming, on battery, 11 s before the display goes off' (Soon -1 1 600 30 19) 'no'
+    Check 'sleep coming, on battery, display never off' (Soon -1 1 0 0 5000) 'no'
+
     # The power plan as the program reads it, against powercfg. powercfg's last two hex values are the AC and
     # the DC index, in any Windows language. /qh, because some power plans hide the lid action from /q.
     function Powercfg-Value([string]$sub, [string]$setting, [bool]$dc) {

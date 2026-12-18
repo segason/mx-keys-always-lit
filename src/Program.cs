@@ -18,8 +18,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MX Keys Always Lit")]
 [assembly: AssemblyProduct("MX Keys Always Lit")]
 [assembly: AssemblyDescription("Keeps the backlight of a Logitech MX Keys keyboard on")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace MxBacklight
 {
@@ -168,7 +168,7 @@ AwayWhenLocked = yes
 AwayAfterMinutes = 0
 
 # The away animations end after this many minutes, from 1 to 240, with the goodbye. They also
-# end, with the goodbye, shortly before this PC goes to sleep.
+# end, without a goodbye, shortly before this PC goes to sleep.
 AwayMaxMinutes = 15
 
 # A sweep from left to right when the keyboard is switched on.
@@ -552,9 +552,8 @@ Verbose = no
         private bool closing;
         private bool displayKnown;
         private bool lidClosed;
-
-        // D2: the away animations and the goodbye end this many seconds before Windows sleeps on its timer.
-        private const int SleepMarginSeconds = 10;
+        private bool lidKnown;              // Windows reported the lid once: its first report is the state as found
+        private double lidClosedAt = -1;    // when the lid was closed while the program ran; -1 when open or closed before
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -748,26 +747,19 @@ Verbose = no
             UpdateStatus();
         }
 
-        // Whether Windows is about to sleep: the lid is closed and closing it does something, or the idle time comes
-        // within SleepMarginSeconds of the sleep timeout, or (D3) on battery of the display timeout. Each value is
+        // Whether Windows is about to sleep (SleepComing): the lid was just closed and closing it does something, or the
+        // idle time comes within 10 s of the sleep timeout, or (D3) on battery of the display timeout. Each value is
         // read for the current power source.
         private void CheckSleepSoon()
         {
             if (closing) return;
             bool battery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
             double idle = IdleSeconds();
-            string why = null;
-            if (lidClosed && PowerPlan.LidAction(battery) > 0) why = "the lid is closed";
-            if (why == null)
-            {
-                int sleep = PowerPlan.SleepTimeoutSeconds(battery);
-                if (sleep > 0 && idle >= sleep - SleepMarginSeconds) why = "Windows sleeps in " + Math.Max(0, (int)(sleep - idle)) + " s";
-            }
-            if (why == null && battery)
-            {
-                int display = PowerPlan.DisplayTimeoutSeconds(true, keeper.Locked);
-                if (display > 0 && idle >= display - SleepMarginSeconds) why = "the display goes off in " + Math.Max(0, (int)(display - idle)) + " s, on battery";
-            }
+            double lidFor = lidClosed && lidClosedAt >= 0 ? (HidppLink.NowMs - lidClosedAt) / 1000.0 : -1;
+            int lidAction = lidFor >= 0 ? PowerPlan.LidAction(battery) : 0;
+            int sleep = PowerPlan.SleepTimeoutSeconds(battery);
+            int display = battery ? PowerPlan.DisplayTimeoutSeconds(true, keeper.Locked) : -1;
+            string why = SleepComing.Why(lidFor, lidAction, sleep, display, idle);
             bool soon = why != null;
             if (soon == keeper.SleepSoon) return;
             if (settings.Verbose) log.Write(soon ? "sleep coming: " + why : "sleep no longer coming");
@@ -785,9 +777,14 @@ Verbose = no
 
         private void OnLidChanged(bool open)
         {
-            if (lidClosed == !open) return;
+            // Windows reports the lid once when it is first asked: a lid closed then was closed before the program started,
+            // on a laptop that works closed. Only a close seen while the program runs may mean a sleep.
+            bool first = !lidKnown;
+            lidKnown = true;
+            if (!first && lidClosed == !open) return;
             lidClosed = !open;
-            if (settings.Verbose) log.Write(open ? "the lid is open" : "the lid is closed");
+            lidClosedAt = open || first ? -1 : HidppLink.NowMs;
+            if (settings.Verbose) log.Write(open ? "the lid is open" : (first ? "the lid was closed when the program started" : "the lid is closed"));
             CheckSleepSoon();
         }
 

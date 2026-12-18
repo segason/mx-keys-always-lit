@@ -1,14 +1,18 @@
-# Engine check for MX Keys Always Lit with steady light. A hold switches the light test on, the keyboard's
-# own backlight off and takes the Easy-Switch keys, and every way out has to give all three back.
+# Engine check for MX Keys Always Lit with steady light and animations. A hold switches the light test on,
+# the keyboard's own backlight off and takes the Easy-Switch keys, an animation plays frames of the light
+# test, and every way out has to give all of it back.
 # Loads the engine from bin\MxKeysAlwaysLit.exe (build it first), drives it against the keyboard and reads
 # the keyboard's state through a second, independent connection after every step. Needs nobody at the
-# keyboard. The light goes on and off a few times; the whole run takes about four minutes.
+# keyboard. The light goes on and off a few times; steps 1 to 20 take about four minutes, and the
+# animation steps about five more.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1              about 180 checks
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1              about 180 checks (count to be updated after the 1.3 run)
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -Stress 10   quick lock and unlock cycles
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -Noise 6     late answers on purpose
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -AnimationsOnly   the animation steps alone
 #
+# -AnimationsOnly runs step 0, the light test steps 0a to 0c and the animation steps 21 to 42 alone,
+# without steps 1 to 20. It takes about five minutes, and its log is bin\engine-animations-log.txt.
 # The animation steps move the mouse pointer by one pixel and back now and then, so that Windows counts input.
 # Does not start while the program runs (quit it from its tray menu) or while the PC was used in the last
 # two minutes. The log goes to bin\, and its last line reads "RESULT: <n> checks, <n> failed, ...".
@@ -372,10 +376,12 @@ function Run-AnimationSteps {
     Check '23 display off keeps away' ([string](Count-Log $AWAYEND)) ([string]$n)
     Expect-Release '24 display on' 'paused' { $ka.DisplayOff = $false }
     Check '24 away ended for the display' ([string]((Last-Log $AWAYEND) -match 'the display is on again')) 'True'
+    Check-Played '24 away' 'away' 0.1
     Expect-Hold '25 unlock' { $ka.Locked = $false }
     $n = Count-Log 'animation goodbye started \(the display is off\)'
     Expect-Release '26 display off at the PC' 'paused' { $ka.DisplayOff = $true }
     Check '26 goodbye before the light went' ([string]((Count-Log 'animation goodbye started \(the display is off\)') -gt $n)) 'True'
+    Check-Played '26 goodbye' 'goodbye' 0.15
     Expect-Hold '26b display on' { $ka.DisplayOff = $false }
 
     # A sleep cuts the goodbye short: the light is handed back before Sleep returns.
@@ -586,6 +592,41 @@ function Run-AnimationSteps {
     Set-Switch 0
     Start-Sleep -Milliseconds 500
     Expect-Free '41 end'
+
+    # Keys that the away animations took, left with a run that ended hard, with steady light off: the next
+    # start gives them back, together with the light.
+    Set-Switch 1
+    [void](Req $script:iTest 2 ([byte[]](0x11, 0, 0)))
+    Set-Switch 0
+    Set-Keys $true
+    Check '42 before, keys taken' (Read-Keys) $ALLIN
+    $s10 = New-Settings; $s10.Animations = $true; $s10.SteadyLight = $false
+    $k10 = New-Object MxBacklight.Keeper($s10, [EngineLog]::Sink()); $script:kw = $k10
+    $k10.Paused = $true
+    $n = Count-Log $END
+    $k10.Start()
+    Check '42 leftover ended' ([string]((Wait-Log $END $n 9000) -ge 0)) 'True'
+    Start-Sleep -Milliseconds 1500
+    Check '42 keys given back' (Read-Keys) $ALLOUT
+    $k10.Stop(); $script:kw = $null
+    Start-Sleep -Milliseconds 300
+    Expect-Free '42'
+}
+
+# The timing of a play, from the engine's line "animation <name> played: <f> frames, <s> skipped, <l> more than
+# 50 ms late, <r> reads to keep the radio awake". The radio must have been kept awake, and at most this share of
+# the frames may be late.
+function Check-Played([string]$step, [string]$name, [double]$lateShare) {
+    $line = Last-Log "animation $name played: "
+    $m = [regex]::Match([string]$line, 'played: (\d+) frames, (\d+) skipped, (\d+) more than 50 ms late, (\d+) reads')
+    Check "$step, timing logged" ([string]$m.Success) 'True'
+    if (-not $m.Success) { return }
+    $frames = [int]$m.Groups[1].Value
+    $late = [int]$m.Groups[3].Value
+    $reads = [int]$m.Groups[4].Value
+    Note "      (${name}: $frames frames, $($m.Groups[2].Value) skipped, $late late, $reads reads)"
+    Check "$step, radio kept awake" ([string]($reads -gt 0)) 'True'
+    Check "$step, frames on time" ([string]($late -le [Math]::Max(1, [Math]::Floor($frames * $lateShare)))) 'True'
 }
 
 # A light of the light test left on with the hidden switch off, as a visit to another computer leaves it.

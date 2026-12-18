@@ -166,6 +166,8 @@ namespace MxBacklight
             public BacklightTarget Target;
             public double NextProbeAt;
             public double OfflineSince = -1;
+            public bool EverFound;          // a keyboard was found in this slot before (D1)
+            public double GoneSince = -1;   // since when it was lost, or not found; -1 while found or never looked for (D1)
 
             public byte[] Config;           // the last getConfig reply
             public bool PowerKnown;
@@ -220,6 +222,11 @@ namespace MxBacklight
             public byte[] FrameShown;       // the lights of the frame last sent
             public double NextRepeatAt;     // when the frame that shows is sent again
             public FlashGuard Guard = new FlashGuard();
+            public double ShownAt;          // the answer to the frame that shows now
+            public double PlayAskedAt;      // when the animation was started, for the time to its first frame
+            public double FirstAnswerMs;    // how long its first frame took, from the start
+            public int PlayFrames, PlaySkipped, PlayLate, PlayReads;   // since the first frame of this play
+            public bool RadioAwake;         // the reads before the first frame have woken the radio
             public bool AfterAnimation;     // an animation ended, and the light was neither held nor handed back since
             public bool Lit;                // the last thing sent left light on: a hold, a refresh or a frame
 
@@ -239,7 +246,6 @@ namespace MxBacklight
             public string Interface;
             public HidppLink Link;
             public List<Slot> Slots = new List<Slot>();
-            public bool Found;              // a keyboard was found on it: over Bluetooth, the next find is not a new connect
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -291,12 +297,12 @@ namespace MxBacklight
 
         // For D1 (what plays when a keyboard is found).
         private const double WelcomeWithinMs = 120000;     // a welcome that cannot play by then is dropped
-        private const double ReceiverQuietMs = 5000;       // through a receiver, a find after this long offline is a connect
         private const double ListingsKeptMs = 30000;
         private readonly Dictionary<string, double> listedAt = new Dictionary<string, double>();   // while listed: when first listed
         private readonly List<KeyValuePair<string, double>> listings = new List<KeyValuePair<string, double>>();  // first listings, latest 30 s
         private readonly HashSet<string> handedAway = new HashSet<string>();   // by Key: sent away with an Easy-Switch key, until found again
         private bool scannedOnce;
+        private bool keepAwakeNow;          // a player came back before its keyboard's radio may doze: no wait
         private double lastScanAt = double.NegativeInfinity;
         private volatile bool scanSoon;
         private long wokeAtMs = long.MinValue;              // when the PC last woke up (HidppLink.NowMs), read and written with Interlocked
@@ -546,7 +552,8 @@ namespace MxBacklight
                                 }
                             }
                         }
-                        if (asleep) released.Set();
+                        // Only once this round has seen the sleep and cut what played: Sleep() may come in the middle of a round.
+                        if (asleep && cutShort) released.Set();
 
                         foreach (Port p in ports.ToArray())
                         {
@@ -673,6 +680,12 @@ namespace MxBacklight
         // How long the engine can sleep before something is due.
         private int NextWaitMs(double nextScan)
         {
+            if (keepAwakeNow)
+            {
+                // A player handed the engine back between two reads: it must be back within some 20 ms.
+                keepAwakeNow = false;
+                return 0;
+            }
             double due = Math.Min(nextScan, nextStatsAt);
             PauseCause cause = Cause;
             bool pausedNow = PausedNow(cause);
@@ -686,7 +699,7 @@ namespace MxBacklight
                     if (s.Target != null && s.Welcome != Welcome.None && s.Playing == null && !displayOff && !paused && !asleep) due = Math.Min(due, s.WelcomeRetryAt);
                     if (s.Target == null) due = Math.Min(due, s.NextProbeAt);
                     else if (s.Playing != null) due = Math.Min(due, s.NextPulseAt);   // also while paused
-                    else if (!pausedNow && !awayPause)
+                    else if (!pausedNow && !awayPause && !s.WelcomePending)     // a pending one waits for WelcomeDecideAt alone
                     {
                         double next = Math.Max(s.NextPulseAt, s.HandsOffUntil);
                         if (!Wanted(s)) due = Math.Min(due, s.NextPowerCheckAt);
@@ -878,7 +891,10 @@ namespace MxBacklight
             double now = HidppLink.NowMs;
             if (t != null)
             {
-                double offlineFor = s.OfflineSince >= 0 ? now - s.OfflineSince : -1;
+                double goneFor = s.GoneSince >= 0 ? now - s.GoneSince : -1;
+                bool foundBefore = s.EverFound;
+                s.EverFound = true;
+                s.GoneSince = -1;
                 s.Target = t;
                 s.State = SlotState.Keyboard;
                 s.OfflineSince = -1;
@@ -915,11 +931,11 @@ namespace MxBacklight
                 Log(string.Format(CultureInfo.InvariantCulture,
                     "found {0} via {1} (backlight feature version {2})", Label(s), t.Transport, t.Version));
                 bool leftOn = LookForLeftovers(p, s);
-                // D1. Over Bluetooth the interface comes and goes with the keyboard, so the first find on it is a
-                // connect. Otherwise, a find after a while offline is one; a shorter gap is only a hiccup.
+                // D1: whether this find is a connect (ConnectRule.IsConnect).
                 bool handed = handedAway.Remove(Key(p, s));
-                bool connect = (p.Link.UsagePage == 0xFF43 && !p.Found) || offlineFor >= ReceiverQuietMs;
-                p.Found = true;
+                double listed;
+                if (!listedAt.TryGetValue(p.Interface, out listed)) listed = double.NegativeInfinity;
+                bool connect = ConnectRule.IsConnect(p.Link.UsagePage == 0xFF43, double.IsNegativeInfinity(listed), foundBefore, goneFor);
                 if (connect && settings.Animations && HidppLink.NowMs - startedAt >= settings.WelcomeGraceSeconds * 1000.0)
                 {
                     s.WelcomePending = true;
@@ -940,6 +956,7 @@ namespace MxBacklight
             {
                 s.State = SlotState.NotAKeyboard;
                 s.OfflineSince = -1;
+                if (s.GoneSince < 0) s.GoneSince = now;      // nothing here yet: a keyboard paired later connects
                 s.NextProbeAt = now + NotAKeyboardRetryMs;
             }
             else
@@ -947,6 +964,7 @@ namespace MxBacklight
                 // No answer, or the receiver says the device is not reachable: paired but asleep or elsewhere.
                 s.State = SlotState.Offline;
                 if (s.OfflineSince < 0) s.OfflineSince = now;
+                if (s.GoneSince < 0) s.GoneSince = now;
                 s.NextProbeAt = now + (now - s.OfflineSince > OfflineSlowAfterMs ? OfflineRetrySlowMs : OfflineRetryMs);
             }
         }
@@ -962,8 +980,9 @@ namespace MxBacklight
             // Easy-Switch keys left with this program would do nothing until the keyboard is switched off
             // and on, and a hold that is ended switches the own backlight on before it gives the keys
             // back. So for someone who uses steady light the keys are asked about on every keyboard found,
-            // whatever its own backlight says. Asking needs no hidden feature.
-            if (settings.SteadyLight) Mark(p, s, Open.Keys);
+            // whatever its own backlight says, and so for someone who uses animations: the away animations take the
+            // keys too. Asking needs no hidden feature.
+            if (settings.SteadyLight || settings.Animations) Mark(p, s, Open.Keys);
             bool leftOn = false;
             // The light test only for someone who uses steady light or animations: the others never had it touched.
             if (settings.SteadyLight || settings.Animations)
@@ -1044,6 +1063,7 @@ namespace MxBacklight
             ResetAnimation(s);
             s.State = SlotState.Offline;
             s.OfflineSince = HidppLink.NowMs;
+            if (s.GoneSince < 0) s.GoneSince = HidppLink.NowMs;
             s.NextProbeAt = HidppLink.NowMs + 1000;
         }
 
@@ -1527,105 +1547,279 @@ namespace MxBacklight
             s.FrameShown = null;
             s.NextRepeatAt = 0;
             s.NextPulseAt = 0;
+            s.ShownAt = 0;
+            s.PlayAskedAt = HidppLink.NowMs;
+            s.FirstAnswerMs = 0;
+            s.PlayFrames = 0;
+            s.PlaySkipped = 0;
+            s.PlayLate = 0;
+            s.PlayReads = 0;
+            s.RadioAwake = false;
             Log(Label(s) + ": animation " + name + " started (" + why + ")");
             PublishStatus();
         }
 
-        // Sends the frame that is due, repeats the one that shows, or ends a short animation at its end.
-        // The next round is due at the next frame or the next repeat, whichever comes first.
+        // The player. The keyboard's radio dozes off some 20 ms after an exchange and then takes 0.35 to 1.4 s to hear
+        // the next command (findings, "Frame timing"). So while an animation plays, reads of the light test's state
+        // keep it awake between the frames; each frame goes out one exchange before its time, by a clock that starts
+        // at the answer to the first frame; a frame whose time has passed is skipped, never sent late in a hurry; no
+        // frame shows for less than FlashRule.MinFrameMs, and the flash guard keeps the switch-ons apart. One command
+        // at a time, each waiting for its answer. The player keeps the engine for SliceMs at most, or until something
+        // else needs it; the main loop then calls it again at once.
+        private const double LeadMs = 40;           // a frame goes out this long before its time, so that it lands on time
+        private const double KeepStopMs = 10;       // no read is started this close to a send
+        private const double SliceMs = 250;         // the longest the player keeps the engine at a time
+        private const double LateMs = 50;           // a frame answered later than this after its time counts as late
+        private const double AwakeAnswerMs = 100;   // a read answered this fast: the radio is awake
+        private const double WakeTryMs = 2000;      // the longest the player tries to wake the radio before a first frame
+        private const int FirstFrameWaitMs = 1600;  // a first frame waits this long for its answer before it is sent again
+        private const int ReadWaitMs = 700;         // a read waits this long for its answer
+        private const double PlayPowerRoomMs = 100;    // a power check between two frames needs this much room
+
+        // Plays the animation: the frame that is due goes out, the one that shows is repeated, a short animation ends
+        // at its end, and in between the radio is kept awake.
         private void PlayStep(Port p, Slot s)
         {
-            BacklightTarget t = s.Target;
-            double now = HidppLink.NowMs;
-            Animation a = s.Playing;
-            double elapsed = now - s.PlayStartAt;
-            if (a.Loops && a.LengthMs > 0 && elapsed >= a.LengthMs)
+            double sliceEnd = HidppLink.NowMs + SliceMs;
+            double actAt = 0;       // a time on the clock the player was let to act at, a few ms early
+            while (true)
             {
-                // At the end of a loop the away animations may change their pattern.
-                double boundary = Math.Floor(elapsed / a.LengthMs) * a.LengthMs;
-                Animation next = AwayPattern(s, boundary >= settings.AwayCycleSeconds * 1000.0);
-                if (next == null)
+                if (stopping || p.Link.Broken || s.Target == null || s.Playing == null) return;
+                if (s.FirstFrame && !s.RadioAwake)
                 {
-                    EndAnimation(p, s, "no away animation chosen");
-                    return;
+                    if (!WakeRadio(p, s)) return;
+                    s.RadioAwake = true;
                 }
-                if (next != a)
-                {
-                    s.Playing = next;
-                    s.PlayStartAt += boundary;
-                    if (now - s.PlayStartAt >= next.LengthMs) s.PlayStartAt = now;     // far behind: start it now
-                    s.FrameStep = -1;
-                    a = next;
-                    elapsed = now - s.PlayStartAt;
-                    if (settings.Verbose) Log(Label(s) + ": animation away now " + a.Name);
-                }
-            }
-            int i = a.FrameAt(elapsed);
-            if (i < 0)
-            {
-                EndAnimation(p, s, "played to its end");
-                return;
-            }
-            double loops = a.Loops && a.LengthMs > 0 ? Math.Floor(elapsed / a.LengthMs) : 0;
-            double frameEnd = s.PlayStartAt + loops * a.LengthMs;
-            for (int k = 0; k <= i; k++) frameEnd += Math.Max(0, a.Frames[k].Ms);
-            long step = (long)loops * a.Frames.Length + i;
 
-            if (step != s.FrameStep || now >= s.NextRepeatAt)
-            {
-                byte[] lights = a.Frames[i].ToBytes();
-                double earliest = s.Guard.EarliestSend(lights, now);
-                if (earliest > now)
+                double now = HidppLink.NowMs;
+                double clock = Math.Max(now, actAt);
+                Animation a = s.Playing;
+                // Where on the animation's clock the frame sent now lands. The first frame starts the clock.
+                double at = s.FirstFrame ? 0 : clock - s.PlayStartAt + LeadMs;
+                if (!s.FirstFrame && a.Loops && a.LengthMs > 0 && at >= a.LengthMs)
                 {
-                    // Too soon after the last switch-on: wait, or let this frame go if its time runs out first.
-                    s.NextPulseAt = Math.Min(earliest, frameEnd);
-                    return;
-                }
-                int error;
-                Mark(p, s, Open.Test);
-                if (!t.LightTestShow(lights, out error))
-                {
-                    if (BacklightTarget.Refused(error))
+                    // At the end of a loop the away animations may change their pattern.
+                    double boundary = Math.Floor(at / a.LengthMs) * a.LengthMs;
+                    Animation next = AwayPattern(s, boundary >= settings.AwayCycleSeconds * 1000.0);
+                    if (next == null)
                     {
-                        Log(string.Format(CultureInfo.InvariantCulture,
-                            "{0}: the keyboard refused the light test command (error {1}), so it plays no animations", Label(s), error));
-                        s.SteadyCapable = false;
-                        EndAnimation(p, s, "the keyboard refused the light test");
+                        EndAnimation(p, s, "no away animation chosen");
                         return;
                     }
-                    Trouble(p, s, "the keyboard did not confirm an animation frame", error);
+                    if (next != a)
+                    {
+                        s.Playing = next;
+                        s.PlayStartAt += boundary;
+                        if (clock - s.PlayStartAt + LeadMs >= next.LengthMs) s.PlayStartAt = clock + LeadMs;   // far behind: start it now
+                        s.FrameStep = -1;
+                        a = next;
+                        at = clock - s.PlayStartAt + LeadMs;
+                        if (settings.Verbose) Log(Label(s) + ": animation away now " + a.Name);
+                    }
+                }
+                int i = a.FrameAt(at);
+                bool last = false;
+                if (i < 0)
+                {
+                    // Past the last frame's time: it shows to the end, which comes on time, not a lead early.
+                    i = a.FrameAt(clock - s.PlayStartAt);
+                    last = true;
+                }
+                if (i < 0)
+                {
+                    EndAnimation(p, s, "played to its end");
                     return;
                 }
-                double sentAt = HidppLink.NowMs;
-                bool first = s.FirstFrame;
-                bool rearmed = t.Rearmed;
-                s.Guard.Sent(lights, sentAt);
-                s.FirstFrame = false;
-                s.FrameStep = step;
-                s.FrameShown = lights;
-                s.NextRepeatAt = sentAt + settings.SteadyRepeatSeconds * 1000.0;
-                s.Lit = true;
-                s.Failures = 0;
-                s.HoldCommands++;
-                s.LastOk = DateTime.Now;
-                if (first) s.ReleaseDone.Clear();
-                if (rearmed && !first)
+                double loops = a.Loops && a.LengthMs > 0 ? Math.Floor(at / a.LengthMs) : 0;
+                double frameStart = s.PlayStartAt + loops * a.LengthMs;
+                for (int k = 0; k < i; k++) frameStart += Math.Max(0, a.Frames[k].Ms);
+                double frameEnd = frameStart + Math.Max(0, a.Frames[i].Ms);
+                if (!a.Loops && i == a.Frames.Length - 1) last = true;
+                long step = (long)loops * a.Frames.Length + i;
+
+                bool newFrame = step != s.FrameStep;
+                double nextFrameAt = last ? frameEnd : frameEnd - LeadMs;
+                double nextAt = newFrame ? nextFrameAt : Math.Min(nextFrameAt, s.NextRepeatAt);
+                bool hard = false;
+                if (newFrame || clock >= s.NextRepeatAt)
                 {
-                    Log(Label(s) + ": the keyboard had forgotten the light test (switched off and on, or back from another computer), the animation goes on");
+                    byte[] lights = a.Frames[i].ToBytes();
+                    double earliest = s.Guard.EarliestSend(lights, now);
+                    if (newFrame && s.FrameStep >= 0) earliest = Math.Max(earliest, s.ShownAt + FlashRule.MinFrameMs);
+                    if (earliest <= now)
+                    {
+                        if (!SendFrame(p, s, i, step, lights, frameStart, newFrame)) return;
+                        actAt = 0;
+                        continue;
+                    }
+                    // Too soon after the last switch-on or the last frame: wait for it, or let this frame go if its
+                    // time runs out first. A first frame is always waited for.
+                    if (s.FirstFrame || earliest < nextAt)
+                    {
+                        nextAt = earliest;
+                        hard = true;
+                    }
                 }
-                if (first || rearmed || sentAt >= s.NextOwnCheckAt)
-                {
-                    bool expected = first || rearmed || s.ExpectChanges;
-                    s.ExpectChanges = false;
-                    s.NextOwnCheckAt = sentAt + OwnCheckEveryMs;
-                    OwnLightAndKeysWhilePlaying(p, s, expected);
-                    if (s.Target == null || p.Link.Broken || s.Playing == null) return;
-                }
-                else if (!settings.SteadyLight) OwnLightBackOn(p, s);
-                if (s.Target == null || p.Link.Broken) return;
+                if (!KeepAwake(p, s, nextAt, hard, sliceEnd)) return;
+                actAt = nextAt + 1;     // just past it, so that the frame due then is taken
             }
-            s.NextPulseAt = Math.Min(frameEnd, s.NextRepeatAt);
-            if (HidppLink.NowMs >= s.NextPowerCheckAt) CheckPower(p, s);
+        }
+
+        // Sends one frame and keeps the books. False when the animation or the keyboard is gone.
+        private bool SendFrame(Port p, Slot s, int i, long step, byte[] lights, double planned, bool newFrame)
+        {
+            BacklightTarget t = s.Target;
+            bool first = s.FirstFrame;
+            int error;
+            Mark(p, s, Open.Test);
+            if (!t.LightTestShow(lights, first ? FirstFrameWaitMs : ReadWaitMs, out error))
+            {
+                if (BacklightTarget.Refused(error))
+                {
+                    Log(string.Format(CultureInfo.InvariantCulture,
+                        "{0}: the keyboard refused the light test command (error {1}), so it plays no animations", Label(s), error));
+                    s.SteadyCapable = false;
+                    EndAnimation(p, s, "the keyboard refused the light test");
+                    return false;
+                }
+                Trouble(p, s, "the keyboard did not confirm an animation frame", error);
+                return false;
+            }
+            double answeredAt = HidppLink.NowMs;
+            bool rearmed = t.Rearmed;
+            s.Guard.Sent(lights, answeredAt);
+            if (first)
+            {
+                s.PlayStartAt = answeredAt;         // the clock starts at the answer to the first frame
+                s.FirstAnswerMs = answeredAt - s.PlayAskedAt;
+            }
+            else if (newFrame)
+            {
+                s.PlayFrames++;
+                if (s.FrameStep >= 0 && step > s.FrameStep + 1) s.PlaySkipped += (int)(step - s.FrameStep - 1);
+                if (answeredAt - planned > LateMs) s.PlayLate++;
+            }
+            s.FirstFrame = false;
+            s.FrameStep = step;
+            s.FrameShown = lights;
+            if (newFrame) s.ShownAt = answeredAt;
+            s.NextRepeatAt = answeredAt + settings.SteadyRepeatSeconds * 1000.0;
+            s.Lit = true;
+            s.Failures = 0;
+            s.HoldCommands++;
+            s.LastOk = DateTime.Now;
+            if (first) s.ReleaseDone.Clear();
+            if (rearmed && !first)
+            {
+                Log(Label(s) + ": the keyboard had forgotten the light test (switched off and on, or back from another computer), the animation goes on");
+            }
+            if (first || rearmed || answeredAt >= s.NextOwnCheckAt)
+            {
+                bool expected = first || rearmed || s.ExpectChanges;
+                s.ExpectChanges = false;
+                s.NextOwnCheckAt = answeredAt + OwnCheckEveryMs;
+                double before = HidppLink.NowMs;
+                OwnLightAndKeysWhilePlaying(p, s, expected);
+                if (s.Target == null || p.Link.Broken || s.Playing == null) return false;
+                // These exchanges are not in the frame's time: the clock waits for them, so that no frame is skipped
+                // or late because of them. The frame that shows shows that much longer.
+                s.PlayStartAt += HidppLink.NowMs - before;
+            }
+            else if (!settings.SteadyLight) OwnLightBackOn(p, s);
+            return s.Target != null && !p.Link.Broken && s.Playing != null;
+        }
+
+        // Before the first frame of a play the radio is usually in its slow rhythm: reads wake it, until one is
+        // answered within AwakeAnswerMs or WakeTryMs have passed. False when the engine is wanted elsewhere first, or
+        // the keyboard went away; the main loop calls again.
+        private bool WakeRadio(Port p, Slot s)
+        {
+            double start = HidppLink.NowMs;
+            while (true)
+            {
+                if (stopping || p.Link.Broken || s.Target == null) return false;
+                if (WantedElsewhere())
+                {
+                    HandBack(s);
+                    return false;
+                }
+                double sent = HidppLink.NowMs;
+                if (sent - start >= WakeTryMs) return true;
+                int error;
+                bool answered = s.Target.LightTestPing(ReadWaitMs, out error);
+                s.PlayReads++;
+                if (answered && HidppLink.NowMs - sent <= AwakeAnswerMs) return true;
+                // Only a missing answer is worth another read; anything else is for the frame to find out.
+                if (!answered && error != HidppLink.ErrTimeout) return true;
+            }
+        }
+
+        // Keeps the radio awake until `until`: a read whenever there is room for one before it, a power check when one
+        // is due and there is room for it. A time that only the animation's clock sets may be met up to KeepStopMs
+        // early; a hold of the flash rule (hard) is waited out to the millisecond. False when the engine is wanted
+        // elsewhere, the slice is used up, or the animation or the keyboard is gone.
+        private bool KeepAwake(Port p, Slot s, double until, bool hard, double sliceEnd)
+        {
+            bool reads = true;
+            while (true)
+            {
+                if (stopping || p.Link.Broken || s.Target == null || s.Playing == null) return false;
+                double now = HidppLink.NowMs;
+                if (now >= until) return true;
+                double room = until - now;
+                if (room <= KeepStopMs)
+                {
+                    if (!hard) return true;
+                    Thread.Sleep(0);        // the last few milliseconds of a hold
+                    continue;
+                }
+                if (now >= sliceEnd || WantedElsewhere())
+                {
+                    HandBack(s);
+                    return false;
+                }
+                if (now >= s.NextPowerCheckAt && room >= PlayPowerRoomMs)
+                {
+                    CheckPower(p, s);       // an exchange too
+                    continue;
+                }
+                if (!reads)
+                {
+                    Thread.Sleep((int)Math.Min(15, room - KeepStopMs));
+                    continue;
+                }
+                int error;
+                bool answered = s.Target.LightTestPing(ReadWaitMs, out error);
+                s.PlayReads++;
+                // A read that fails at once (a receiver that has lost the keyboard) is not tried again in this slice.
+                if (!answered && error != HidppLink.ErrTimeout) reads = false;
+            }
+        }
+
+        // Something else needs the engine: a pause, a sleep, a notification, a setting, the end.
+        private bool WantedElsewhere()
+        {
+            if (stopping) return true;
+            if (!wake.WaitOne(0)) return false;
+            wake.Set();             // for the main loop, which runs at once
+            return true;
+        }
+
+        // Back to the main loop, which calls the player again at once: the radio must not doze.
+        private void HandBack(Slot s)
+        {
+            s.NextPulseAt = HidppLink.NowMs;
+            keepAwakeNow = true;
+        }
+
+        // How the play went, once it is over: the frames after the first, the ones skipped and the late ones (more than
+        // LateMs after their time), and the reads that kept the radio awake.
+        private void LogPlayed(Slot s)
+        {
+            if (s.Playing == null || s.FirstFrame) return;
+            Log(string.Format(CultureInfo.InvariantCulture,
+                "{0}: animation {1} played: {2} frames, {3} skipped, {4} more than 50 ms late, {5} reads to keep the radio awake, first frame answered after {6:F0} ms",
+                Label(s), s.PlayingName, s.PlayFrames, s.PlaySkipped, s.PlayLate, s.PlayReads, s.FirstAnswerMs));
         }
 
         // With steady light an animation works as a hold: the own backlight off, the Easy-Switch keys here.
@@ -1663,6 +1857,7 @@ namespace MxBacklight
         {
             if (s.Playing == null) return;
             Log(Label(s) + ": animation " + s.PlayingName + " ended (" + why + ")");
+            LogPlayed(s);
             StopPlaying(s);
             s.AfterAnimation = true;
             s.NextPulseAt = 0;
@@ -1843,6 +2038,7 @@ namespace MxBacklight
             if (s.Playing != null)
             {
                 Log(Label(s) + ": animation " + s.PlayingName + " ended (" + why + ")");
+                LogPlayed(s);
                 StopPlaying(s);
                 PublishStatus();
             }
