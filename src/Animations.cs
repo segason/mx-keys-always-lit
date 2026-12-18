@@ -2,6 +2,7 @@
 // Nothing in this file talks to a keyboard: the engine (Keeper.cs) plays these frames through the light test.
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace MxBacklight
 {
@@ -294,6 +295,161 @@ namespace MxBacklight
         private static bool IsOn(byte[] lights)
         {
             return lights != null && lights.Length > 0 && (lights[0] & Lights.Backlight) != 0;
+        }
+    }
+
+    /// <summary>What the keyboards show, as the away rules see it.</summary>
+    public enum Show
+    {
+        /// <summary>As without animations: held, refreshed, or paused by the usual rules.</summary>
+        Normal,
+        /// <summary>The away animations play on every keyboard that may animate, whatever the lock, display and idle rules say.</summary>
+        Away,
+        /// <summary>The light is let go on every keyboard until somebody is back: input, the unlock, or the display coming on.</summary>
+        Dark
+    }
+
+    /// <summary>What the engine knows about the PC in one round.</summary>
+    public sealed class ShowFacts
+    {
+        public double NowMs;
+        public bool Locked, DisplayOff, Paused, Asleep, SleepSoon;
+        public int LastInputTick;   // GetLastInputInfo; only ever compared for equality, so a wrapped tick does no harm
+        public double IdleMs;
+    }
+
+    /// <summary>
+    /// When the away animations play, and when the goodbye plays. The engine calls Next once per round with the
+    /// facts of that round; the settings are read at every call. Starts and ends follow edges (a lock, an unlock,
+    /// the display coming on), so a PC that wakes up still locked does not start the away animations again.
+    /// </summary>
+    public sealed class AwayRules
+    {
+        private readonly KeeperSettings settings;
+        private ShowFacts last;
+        private Show show = Show.Normal;
+        private double awayStartMs;
+        private int awayStartTick;
+        private bool idleStarted;
+        private int idleStartTick;
+        private bool goodbyeNow;
+        private bool changed;
+        private string why = "";
+
+        public AwayRules(KeeperSettings settings)
+        {
+            if (settings == null) throw new ArgumentNullException("settings");
+            this.settings = settings;
+        }
+
+        public Show Show { get { return show; } }
+
+        /// <summary>True only for the call that asks for the goodbye.</summary>
+        public bool GoodbyeNow { get { return goodbyeNow; } }
+
+        /// <summary>True when the last call changed Show.</summary>
+        public bool Changed { get { return changed; } }
+
+        /// <summary>The reason for the last change or goodbye.</summary>
+        public string Why { get { return why; } }
+
+        public void Next(ShowFacts f)
+        {
+            if (f == null) return;
+            goodbyeNow = false;
+            changed = false;
+            ShowFacts before = last;
+            last = Copy(f);
+            if (before == null) return;   // the first call only records the facts
+
+            bool lockEdge = f.Locked && !before.Locked;
+            bool unlockEdge = !f.Locked && before.Locked;
+            bool displayOnEdge = !f.DisplayOff && before.DisplayOff;
+            bool displayOffEdge = f.DisplayOff && !before.DisplayOff;
+
+            if (!settings.Animations)
+            {
+                if (show != Show.Normal) Become(Show.Normal, "animations switched off");
+                return;
+            }
+
+            if (show != Show.Normal)
+            {
+                if (f.Paused) Become(Show.Normal, "paused");
+                else if (f.Asleep) Become(Show.Normal, "the PC is going to sleep");
+                else if (unlockEdge) Become(Show.Normal, "Windows is unlocked");
+                else if (displayOnEdge) Become(Show.Normal, "the display is on again");
+                else if (f.LastInputTick != awayStartTick) Become(Show.Normal, "input on this PC");
+                else if (show == Show.Away && f.SleepSoon) Become(Show.Dark, "Windows is about to sleep");
+                else if (show == Show.Away && f.NowMs - awayStartMs >= settings.AwayMaxMinutes * 60000.0)
+                {
+                    Become(Show.Dark, "after " + settings.AwayMaxMinutes.ToString("0.##", CultureInfo.InvariantCulture) + " min");
+                    goodbyeNow = settings.GoodbyeAnimation;
+                }
+                return;
+            }
+
+            // Normal. The away animations start at an edge, never in the middle of a lock or a sleep.
+            bool mayStart = !f.Paused && !f.Asleep && !f.SleepSoon
+                && !string.Equals(settings.AwayAnimation, "none", StringComparison.OrdinalIgnoreCase);
+            if (mayStart && lockEdge && settings.AwayWhenLocked)
+            {
+                StartAway(f, "Windows is locked");
+                return;
+            }
+            if (mayStart && settings.AwayAfterMinutes > 0 && f.IdleMs >= settings.AwayAfterMinutes * 60000.0
+                && !(idleStarted && idleStartTick == f.LastInputTick))
+            {
+                idleStarted = true;
+                idleStartTick = f.LastInputTick;
+                StartAway(f, "no input for " + settings.AwayAfterMinutes.ToString(CultureInfo.InvariantCulture) + " min");
+                return;
+            }
+
+            // The display goes off while somebody may still be there: the goodbye, then the usual pause.
+            if (displayOffEdge && settings.PauseWhenDisplayOff && settings.GoodbyeAnimation && !f.SleepSoon && LightAllowed(f))
+            {
+                goodbyeNow = true;
+                why = "the display is off";
+            }
+        }
+
+        // Whether the usual rules let the light stay on, apart from the display.
+        private bool LightAllowed(ShowFacts f)
+        {
+            if (f.Paused || f.Asleep) return false;
+            if (f.Locked && settings.PauseWhenLocked) return false;
+            if (settings.IdlePauseMinutes > 0 && f.IdleMs >= settings.IdlePauseMinutes * 60000.0) return false;
+            return true;
+        }
+
+        private void StartAway(ShowFacts f, string reason)
+        {
+            awayStartMs = f.NowMs;
+            awayStartTick = f.LastInputTick;
+            Become(Show.Away, reason);
+        }
+
+        private void Become(Show next, string reason)
+        {
+            if (next == show) return;
+            show = next;
+            changed = true;
+            why = reason;
+        }
+
+        private static ShowFacts Copy(ShowFacts f)
+        {
+            ShowFacts c = new ShowFacts();
+            c.NowMs = f.NowMs;
+            c.Locked = f.Locked;
+            c.DisplayOff = f.DisplayOff;
+            c.Paused = f.Paused;
+            c.Asleep = f.Asleep;
+            c.SleepSoon = f.SleepSoon;
+            c.LastInputTick = f.LastInputTick;
+            c.IdleMs = f.IdleMs;
+            return c;
         }
     }
 }

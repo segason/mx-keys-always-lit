@@ -102,6 +102,83 @@ try {
     }
     Check 'settings, defaults' ("$($s.Animations) $($s.AwayMaxMinutes) $($s.WelcomeGraceSeconds) $($s.LowBatteryPercent)") 'False 15 10 10'
     Remove-Item -LiteralPath $ini
+
+    # ---- the away rules: what the keyboards show, from the facts of each round
+    function New-Rules([hashtable]$set) {
+        $st = New-Object MxBacklight.KeeperSettings
+        $st.Animations = $true
+        foreach ($key in $set.Keys) { $st.$key = $set[$key] }
+        $f = New-Object MxBacklight.ShowFacts
+        $f.NowMs = 1000; $f.LastInputTick = 5000
+        $r = [MxBacklight.AwayRules]::new($st)
+        $r.Next($f)
+        return @{ r = $r; f = $f; s = $st }
+    }
+    function Step($x, [hashtable]$change, [double]$ms) {
+        $x.f.NowMs += $ms
+        foreach ($key in $change.Keys) { $x.f.$key = $change[$key] }
+        $x.r.Next($x.f)
+        $t = [string]$x.r.Show
+        if ($x.r.GoodbyeNow) { $t += '+goodbye' }
+        if ($x.r.Changed -or $x.r.GoodbyeNow) { $t += " ($($x.r.Why))" }
+        return $t
+    }
+    $x = New-Rules @{}
+    Check 'rules, lock' (Step $x @{ Locked = $true } 100) 'Away (Windows is locked)'
+    Check 'rules, display off keeps away' (Step $x @{ DisplayOff = $true } 100) 'Away'
+    Check 'rules, display on ends away' (Step $x @{ DisplayOff = $false } 100) 'Normal (the display is on again)'
+    Check 'rules, no new away while still locked' (Step $x @{} 100) 'Normal'
+    Check 'rules, unlock' (Step $x @{ Locked = $false } 100) 'Normal'
+    Check 'rules, lock again' (Step $x @{ Locked = $true } 100) 'Away (Windows is locked)'
+    Check 'rules, input' (Step $x @{ LastInputTick = 6000 } 100) 'Normal (input on this PC)'
+    $x = New-Rules @{}; [void](Step $x @{ Locked = $true } 100)
+    Check 'rules, unlock ends away' (Step $x @{ Locked = $false } 100) 'Normal (Windows is unlocked)'
+    $x = New-Rules @{ AwayMaxMinutes = 1.0 }; [void](Step $x @{ Locked = $true } 100)
+    Check 'rules, time is up' (Step $x @{} 60000) 'Dark+goodbye (after 1 min)'
+    Check 'rules, dark stays with the display off' (Step $x @{ DisplayOff = $true } 100) 'Dark'
+    Check 'rules, dark ends when the display comes on' (Step $x @{ DisplayOff = $false } 100) 'Normal (the display is on again)'
+    $x = New-Rules @{ AwayMaxMinutes = 1.0 }; [void](Step $x @{ Locked = $true } 100); [void](Step $x @{} 60000)
+    Check 'rules, dark ends at input' (Step $x @{ LastInputTick = 7000 } 100) 'Normal (input on this PC)'
+    $x = New-Rules @{ AwayAfterMinutes = 1; AwayMaxMinutes = 1.0 }; [void](Step $x @{ IdleMs = 60000 } 100); [void](Step $x @{ IdleMs = 120000 } 60000)
+    Check 'rules, dark ignores a lock' (Step $x @{ Locked = $true } 100) 'Dark'
+    $x = New-Rules @{ AwayAnimation = 'none' }
+    Check 'rules, no away animation chosen' (Step $x @{ Locked = $true } 100) 'Normal'
+    $x = New-Rules @{ GoodbyeAnimation = $false; AwayMaxMinutes = 1.0 }; [void](Step $x @{ Locked = $true } 100)
+    Check 'rules, time is up, no goodbye' (Step $x @{} 60000) 'Dark (after 1 min)'
+    $x = New-Rules @{}; [void](Step $x @{ Locked = $true } 100)
+    Check 'rules, sleep soon' (Step $x @{ SleepSoon = $true } 100) 'Dark (Windows is about to sleep)'
+    $x = New-Rules @{}
+    Check 'rules, display off at the PC' (Step $x @{ DisplayOff = $true } 100) 'Normal+goodbye (the display is off)'
+    $x = New-Rules @{}
+    Check 'rules, display off with sleep soon' (Step $x @{ DisplayOff = $true; SleepSoon = $true } 100) 'Normal'
+    $x = New-Rules @{ GoodbyeAnimation = $false }
+    Check 'rules, display off, goodbye switched off' (Step $x @{ DisplayOff = $true } 100) 'Normal'
+    $x = New-Rules @{ AwayWhenLocked = $false }
+    Check 'rules, lock without away' (Step $x @{ Locked = $true } 100) 'Normal'
+    Check 'rules, display off while the lock let the light go' (Step $x @{ DisplayOff = $true } 100) 'Normal'
+    $x = New-Rules @{ PauseWhenDisplayOff = $false }
+    Check 'rules, display off without its pause' (Step $x @{ DisplayOff = $true } 100) 'Normal'
+    $x = New-Rules @{ AwayAfterMinutes = 5 }
+    Check 'rules, idle start' (Step $x @{ IdleMs = 300000 } 100) 'Away (no input for 5 min)'
+    Check 'rules, idle, input' (Step $x @{ IdleMs = 0; LastInputTick = 9000 } 100) 'Normal (input on this PC)'
+    Check 'rules, idle again' (Step $x @{ IdleMs = 300000 } 100) 'Away (no input for 5 min)'
+    $x = New-Rules @{}; [void](Step $x @{ Locked = $true } 100)
+    Check 'rules, user pause' (Step $x @{ Paused = $true } 100) 'Normal (paused)'
+    $x = New-Rules @{}; [void](Step $x @{ Locked = $true } 100)
+    Check 'rules, sleep' (Step $x @{ Asleep = $true } 100) 'Normal (the PC is going to sleep)'
+    Check 'rules, wake up still locked' (Step $x @{ Asleep = $false } 100) 'Normal'
+    Check 'rules, wake up still locked, a minute later' (Step $x @{} 60000) 'Normal'
+    $x = New-Rules @{}; [void](Step $x @{ Locked = $true } 100)
+    $x.s.Animations = $false
+    Check 'rules, animations switched off' (Step $x @{} 100) 'Normal (animations switched off)'
+    Check 'rules, animations off, display off' (Step $x @{ Locked = $false; DisplayOff = $true } 100) 'Normal'
+    $x = New-Rules @{}
+    [void](Step $x @{ LastInputTick = [int]::MaxValue - 10 } 100)
+    [void](Step $x @{ Locked = $true } 100)
+    Check 'rules, wrapped ticks, input' (Step $x @{ LastInputTick = [int]::MinValue + 5 } 100) 'Normal (input on this PC)'
+    $x = New-Rules @{ AwayAfterMinutes = 1 }
+    [void](Step $x @{ LastInputTick = -2000000000 } 100)
+    Check 'rules, wrapped ticks, idle start' (Step $x @{ IdleMs = 60000 } 100) 'Away (no input for 1 min)'
 }
 catch {
     $script:Fails++
