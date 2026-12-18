@@ -1434,6 +1434,8 @@ namespace MxBacklight
             f.Paused = paused;
             f.Asleep = asleep;
             f.SleepSoon = sleepSoon;
+            long woke = Interlocked.Read(ref wokeAtMs);
+            f.SecondsSinceWake = woke == long.MinValue ? -1 : Math.Max(0, (f.NowMs - woke) / 1000.0);
             away.Next(f);
             Show next = away.Show;
 
@@ -2198,6 +2200,17 @@ namespace MxBacklight
         private void Refresh(Port p, Slot s)
         {
             BacklightTarget t = s.Target;
+            if (settings.Animations)
+            {
+                // Right after an animation the backlight may have just come on, and the release put it out again:
+                // no new switch-on too soon after it, as in Hold.
+                double earliest = s.Guard.EarliestSend(BacklightOnly, HidppLink.NowMs);
+                if (earliest > HidppLink.NowMs)
+                {
+                    s.NextPulseAt = earliest;
+                    return;
+                }
+            }
             bool battery = !OnCable(s);
             int error;
             double wakeStart = HidppLink.NowMs;
@@ -2321,6 +2334,7 @@ namespace MxBacklight
             s.Refreshes++;
             s.LastOk = DateTime.Now;
             s.LastOnAt = HidppLink.NowMs;
+            s.Guard.Sent(BacklightOnly, s.LastOnAt);
             s.Lit = true;
             s.AfterAnimation = false;
             s.NextPulseAt = Math.Max(s.LastOnAt + IntervalMs(s) - (battery ? WakeLeadMs : 0), s.LastOnAt + 500);

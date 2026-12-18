@@ -199,6 +199,7 @@ Verbose = no
                     created = true;
                     return settings;
                 }
+                HashSet<string> seen = new HashSet<string>();
                 foreach (string raw in File.ReadAllLines(path))
                 {
                     string line = raw.Trim();
@@ -206,6 +207,7 @@ Verbose = no
                     int equals = line.IndexOf('=');
                     if (equals <= 0) continue;
                     string key = line.Substring(0, equals).Trim().ToLowerInvariant();
+                    seen.Add(key);
                     string value = line.Substring(equals + 1).Trim();
                     double number;
                     bool isNumber = double.TryParse(value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out number);
@@ -289,12 +291,46 @@ Verbose = no
                     }
                     if (!understood) log("settings: did not understand '" + line + "'");
                 }
+                AddMissing(path, seen, log);
             }
             catch (Exception ex)
             {
                 log("settings: " + ex.Message + " (using the defaults)");
             }
             return settings;
+        }
+
+        /// <summary>
+        /// A file written by an older version lacks the newer settings: adds each one at the end of the file, with
+        /// its explanation and its default value, in the order of the template. The file's own lines stay as they are.
+        /// </summary>
+        private static void AddMissing(string path, HashSet<string> seen, Action<string> log)
+        {
+            List<string> added = new List<string>();
+            StringBuilder text = new StringBuilder();
+            foreach (string block in Template.Replace("\r\n", "\n").Split(new string[] { "\n\n" }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] lines = block.Trim('\n').Split('\n');
+                string last = lines[lines.Length - 1].Trim();
+                int equals = last.IndexOf('=');
+                if (last.Length == 0 || last[0] == '#' || equals <= 0) continue;
+                string key = last.Substring(0, equals).Trim();
+                if (seen.Contains(key.ToLowerInvariant())) continue;
+                added.Add(key);
+                text.Append("\r\n").Append(string.Join("\r\n", lines)).Append("\r\n");
+            }
+            if (added.Count == 0) return;
+            try
+            {
+                string old = File.ReadAllText(path);
+                string start = old.Length > 0 && !old.EndsWith("\n") ? "\r\n" : "";
+                File.AppendAllText(path, start + text.ToString(), new UTF8Encoding(false));
+                log("settings: added " + string.Join(", ", added.ToArray()) + " to the settings file, each with its explanation and default value");
+            }
+            catch (Exception ex)
+            {
+                log("settings: could not add the newer settings to the file: " + ex.Message);
+            }
         }
 
         /// <summary>Changes one value in the settings file and leaves the rest of the file as it is.</summary>

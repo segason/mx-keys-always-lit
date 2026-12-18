@@ -316,6 +316,7 @@ namespace MxBacklight
         public bool Locked, DisplayOff, Paused, Asleep, SleepSoon;
         public int LastInputTick;   // GetLastInputInfo; only ever compared for equality, so a wrapped tick does no harm
         public double IdleMs;
+        public double SecondsSinceWake = -1;   // since the PC last woke up; below 0 when it did not since the engine started
     }
 
     /// <summary>
@@ -325,6 +326,10 @@ namespace MxBacklight
     /// </summary>
     public sealed class AwayRules
     {
+        /// <summary>No start within this many seconds after the PC woke up: Windows may report the lock it took at
+        /// the sleep only after the wake, while somebody signs in again.</summary>
+        public const double WakeQuietSeconds = 30;
+
         private readonly KeeperSettings settings;
         private ShowFacts last;
         private Show show = Show.Normal;
@@ -390,7 +395,8 @@ namespace MxBacklight
             }
 
             // Normal. The away animations start at an edge, never in the middle of a lock or a sleep.
-            bool mayStart = !f.Paused && !f.Asleep && !f.SleepSoon
+            bool justWoke = f.SecondsSinceWake >= 0 && f.SecondsSinceWake < WakeQuietSeconds;
+            bool mayStart = !f.Paused && !f.Asleep && !f.SleepSoon && !justWoke
                 && !string.Equals(settings.AwayAnimation, "none", StringComparison.OrdinalIgnoreCase);
             if (mayStart && lockEdge && settings.AwayWhenLocked)
             {
@@ -449,6 +455,7 @@ namespace MxBacklight
             c.SleepSoon = f.SleepSoon;
             c.LastInputTick = f.LastInputTick;
             c.IdleMs = f.IdleMs;
+            c.SecondsSinceWake = f.SecondsSinceWake;
             return c;
         }
     }

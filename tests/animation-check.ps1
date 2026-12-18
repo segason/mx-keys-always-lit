@@ -80,6 +80,10 @@ try {
     Check 'guard, a frame without backlight never waits' ([string]$g.EarliestSend($off, 1200)) '1200'
     $g.Sent($on, 1400)
     Check 'guard, staying on never waits' ([string]$g.EarliestSend($on, 1450)) '1450'
+    # The refresh after an animation asks the guard too (Keeper.Refresh): a switch-on, the release, then the refresh.
+    $g = New-Object MxBacklight.FlashGuard; $g.Sent($on, 5000); $g.Sent($off, 5150)
+    Check 'guard, a refresh 200 ms after a switch-on waits' ([string]$g.EarliestSend($on, 5200)) '5400'
+    Check 'guard, a refresh 400 ms after it does not' ([string]$g.EarliestSend($on, 5400)) '5400'
 
     # ---- the settings file
     $ini = Join-Path $binDir 'animation-check.ini'
@@ -89,11 +93,12 @@ try {
     Set-Content -LiteralPath $ini -Encoding UTF8 -Value @('Animations = yes', 'AwayAnimation = Wave', 'AwayCycleSeconds = 2', 'AwayWhenLocked = no', 'AwayAfterMinutes = 7', 'AwayMaxMinutes = 500', 'HelloAnimation = no', 'ArrivalAnimation = no', 'GoodbyeAnimation = no', 'AwayAnimation2 = x')
     $s = [MxBacklight.SettingsFile]::Load($ini, $sink, [ref]$created)
     Check 'settings, read and clamped' ("$($s.Animations) $($s.AwayAnimation) $($s.AwayCycleSeconds) $($s.AwayWhenLocked) $($s.AwayAfterMinutes) $($s.AwayMaxMinutes) $($s.HelloAnimation) $($s.ArrivalAnimation) $($s.GoodbyeAnimation)") 'True wave 5 False 7 240 False False False'
-    Check 'settings, an unknown key is reported' ([string]($script:said.Count -eq 1 -and $script:said[0] -match 'AwayAnimation2')) 'True'
+    $misread = @($script:said | Where-Object { $_ -match 'did not understand' })
+    Check 'settings, an unknown key is reported' ([string]($misread.Count -eq 1 -and $misread[0] -match 'AwayAnimation2')) 'True'
     $script:said.Clear()
     Set-Content -LiteralPath $ini -Encoding UTF8 -Value 'AwayAnimation = rainbow'
     $s = [MxBacklight.SettingsFile]::Load($ini, $sink, [ref]$created)
-    Check 'settings, an unknown animation keeps the default' ("$($s.AwayAnimation) $($script:said.Count)") 'cycle 1'
+    Check 'settings, an unknown animation keeps the default' ("$($s.AwayAnimation) $(@($script:said | Where-Object { $_ -match 'did not understand' }).Count)") 'cycle 1'
     Remove-Item -LiteralPath $ini
     $s = [MxBacklight.SettingsFile]::Load($ini, $sink, [ref]$created)
     $text = Get-Content -LiteralPath $ini -Raw
@@ -102,6 +107,20 @@ try {
     }
     Check 'settings, defaults' ("$($s.Animations) $($s.AwayMaxMinutes) $($s.WelcomeGraceSeconds) $($s.LowBatteryPercent)") 'False 15 10 10'
     Remove-Item -LiteralPath $ini
+
+    # A file from an older version gets the settings it lacks, each with its explanation, once; its own lines stay.
+    $old = Join-Path $binDir 'animation-check-old.ini'
+    Set-Content -LiteralPath $old -Encoding UTF8 -Value @('# MX Keys Always Lit - settings', '', 'KeepLitOnCable = yes', '', 'SteadyLight = yes', '', 'Animations = yes', '', 'Verbose = no')
+    $script:said.Clear()
+    $s = [MxBacklight.SettingsFile]::Load($old, $sink, [ref]$created)
+    $text = [IO.File]::ReadAllText($old)
+    Check 'settings, an older file gets the new settings' ([string]($text -match '(?m)^AwayCycleSeconds = 30\r?$' -and $text -match '(?m)^GoodbyeAnimation = yes\r?$' -and $text -match '(?m)^KeepLitOnBattery = no\r?$')) 'True'
+    Check 'settings, each with its explanation' ([string]($text -match '# Seconds each animation plays in the cycle, from 5 to 600\.\r?\nAwayCycleSeconds = 30')) 'True'
+    Check 'settings, its own lines are kept' ("$($s.SteadyLight) $($s.Animations) $([regex]::Matches($text, '(?m)^Animations = ').Count) $([regex]::Matches($text, '(?m)^SteadyLight = ').Count)") 'True True 1 1'
+    Check 'settings, the addition is logged' ([string](@($script:said | Where-Object { $_ -match 'added .*AwayCycleSeconds' }).Count)) '1'
+    [void][MxBacklight.SettingsFile]::Load($old, $sink, [ref]$created)
+    Check 'settings, added once' ([string]([IO.File]::ReadAllText($old) -eq $text)) 'True'
+    Remove-Item -LiteralPath $old
 
     # ---- the away rules: what the keyboards show, from the facts of each round
     function New-Rules([hashtable]$set) {
@@ -168,6 +187,14 @@ try {
     Check 'rules, sleep' (Step $x @{ Asleep = $true } 100) 'Normal (the PC is going to sleep)'
     Check 'rules, wake up still locked' (Step $x @{ Asleep = $false } 100) 'Normal'
     Check 'rules, wake up still locked, a minute later' (Step $x @{} 60000) 'Normal'
+    $x = New-Rules @{}; [void](Step $x @{ Asleep = $true } 100)
+    Check 'rules, a lock reported right after a wake' (Step $x @{ Asleep = $false; Locked = $true; SecondsSinceWake = 1 } 100) 'Normal'
+    Check 'rules, that lock does not start them later' (Step $x @{ SecondsSinceWake = 61 } 60000) 'Normal'
+    $x = New-Rules @{}
+    Check 'rules, a lock 30 s after a wake' (Step $x @{ Locked = $true; SecondsSinceWake = 30 } 100) 'Away (Windows is locked)'
+    $x = New-Rules @{ AwayAfterMinutes = 5 }
+    Check 'rules, no idle start right after a wake' (Step $x @{ IdleMs = 300000; SecondsSinceWake = 2 } 100) 'Normal'
+    Check 'rules, idle start once the wake is 30 s old' (Step $x @{ IdleMs = 330000; SecondsSinceWake = 32 } 30000) 'Away (no input for 5 min)'
     $x = New-Rules @{}; [void](Step $x @{ Locked = $true } 100)
     $x.s.Animations = $false
     Check 'rules, animations switched off' (Step $x @{} 100) 'Normal (animations switched off)'
