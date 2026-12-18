@@ -7,18 +7,20 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1              about 180 checks
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -Stress 10   quick lock and unlock cycles
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -Noise 6     late answers on purpose
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -AnimationsOnly   the animation steps alone
 #
+# The animation steps move the mouse pointer by one pixel and back now and then, so that Windows counts input.
 # Does not start while the program runs (quit it from its tray menu) or while the PC was used in the last
 # two minutes. The log goes to bin\, and its last line reads "RESULT: <n> checks, <n> failed, ...".
 # Whatever happens, it leaves the keyboard in its normal state: light test off, hidden features off,
 # own backlight enabled, Easy-Switch keys with the keyboard.
-param([string]$Exe = '', [string]$Out = '', [int]$Stress = 0, [int]$Noise = 0, [int]$MinIdleSeconds = 120)
+param([string]$Exe = '', [string]$Out = '', [int]$Stress = 0, [int]$Noise = 0, [int]$MinIdleSeconds = 120, [switch]$AnimationsOnly)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $binDir = Join-Path (Split-Path -Parent $here) 'bin'
 if (-not $Exe) { $Exe = Join-Path $binDir 'MxKeysAlwaysLit.exe' }
 if (-not (Test-Path -LiteralPath $binDir)) { [void](New-Item -ItemType Directory -Path $binDir) }
-if (-not $Out) { $Out = Join-Path $binDir $(if ($Stress -gt 0) { 'engine-stress-log.txt' } elseif ($Noise -gt 0) { 'engine-noise-log.txt' } else { 'engine-check-log.txt' }) }
+if (-not $Out) { $Out = Join-Path $binDir $(if ($Stress -gt 0) { 'engine-stress-log.txt' } elseif ($Noise -gt 0) { 'engine-noise-log.txt' } elseif ($AnimationsOnly) { 'engine-animations-log.txt' } else { 'engine-check-log.txt' }) }
 
 Add-Type -TypeDefinition @'
 using System;
@@ -49,6 +51,21 @@ public static class EngineLog
         i.cbSize = 8;
         if (!GetLastInputInfo(ref i)) return -1;
         return (int)(unchecked((uint)Environment.TickCount - i.dwTime) / 1000);
+    }
+
+    // Input for Windows, as a person at the PC makes it: the pointer one pixel to the right and back.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT { public uint type; public MOUSEINPUT mi; }
+    [DllImport("user32.dll")]
+    private static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    public static uint Poke()
+    {
+        INPUT[] moves = new INPUT[2];
+        moves[0].mi.dx = 1; moves[0].mi.dwFlags = 0x0001;      // INPUT_MOUSE, MOUSEEVENTF_MOVE
+        moves[1].mi.dx = -1; moves[1].mi.dwFlags = 0x0001;
+        return SendInput(2, moves, Marshal.SizeOf(typeof(INPUT)));
     }
 }
 '@
@@ -225,6 +242,9 @@ $KEYSOUTSIDE = 'something gave the Easy-Switch keys back to the keyboard during 
 $FORGOT = 'the keyboard had forgotten the hold'
 $ALLIN = 'D1+ D2+ D3+'
 $ALLOUT = 'D1- D2- D3-'
+$AWAY = 'animation away started'
+$AWAYEND = 'animation away ended'
+$GOODBYE = 'animation goodbye started'
 
 function Expect-Held([string]$step) {
     Check "$step, hidden switch" (Read-Switch) '1'
@@ -284,6 +304,214 @@ function Clean-Up {
     if ((Read-Enabled) -ne '1') { Set-Enabled $true; Note ("cleanup: own backlight enabled " + (Read-Enabled)) }
     if ((Read-Keys) -ne $ALLOUT) { Set-Keys $false; Note ("cleanup: Easy-Switch keys " + (Read-Keys)) }
 }
+# The light test as frames, and what a visit to another computer leaves behind.
+function Run-LightTestSteps {
+    $why = ''; $e = 0; $leftOn = $false   # not $left: PowerShell names ignore case, and $LEFT is a log pattern
+    Check '0a find the light test' ([string]$script:T.FindLightTest([ref]$why)) '1'
+    Check '0a lights listed' (Hex $script:T.LightTestLights 3) '1b 00 07'
+    Check '0a show a frame' ([string]$script:T.LightTestShow([byte[]](0x01, 0, 0x02), [ref]$e)) 'True'
+    Check '0a frame read back' (Read-Test) '01 00 02'
+    [void]$script:T.LightTestShow([byte[]](0xFF, 0xFF, 0xFF), [ref]$e)
+    Check '0a bits outside the list are masked' (Read-Test) '1b 00 07'
+    Check '0a end' ([string]$script:T.LightTestRelease([ref]$e)) 'True'
+    Expect-Free '0a'
+    Set-Switch 1; [void](Req $script:iTest 2 ([byte[]](0x01, 0, 0x04))); Set-Switch 0    # as an Easy-Switch visit leaves it
+    $fresh = [MxBacklight.BacklightTarget]::Probe($script:T.Link, $script:T.Device, 800, 2)
+    Check '0b leftover found' ("$($fresh.LookForLeftover([ref]$leftOn, [ref]$why)) $leftOn") '1 True'
+    Check '0b leftover ended' ([string]$fresh.LightTestRelease([ref]$e)) 'True'
+    Expect-Free '0b'
+    $fresh = [MxBacklight.BacklightTarget]::Probe($script:T.Link, $script:T.Device, 800, 2)
+    Check '0c nothing left' ("$($fresh.LookForLeftover([ref]$leftOn, [ref]$why)) $leftOn") '1 False'
+    Check '0c hidden switch off again' (Read-Switch) '0'
+}
+
+# 'True' when four reads of the light test, 500 ms apart, saw at least two different states.
+function Frames-Change {
+    $seen = @{}
+    for ($i = 0; $i -lt 4; $i++) {
+        $v = Read-Test
+        if ($v -notmatch '^error') { $seen[$v] = $true }
+        if ($i -lt 3) { Start-Sleep -Milliseconds 500 }
+    }
+    return [string]($seen.Count -ge 2)
+}
+# Locks Windows for the engine and checks that the away animations start.
+function Lock-Away([string]$step) {
+    $n = Count-Log $AWAY
+    $script:ka.Locked = $true
+    Check "$step, away started" ([string]((Wait-Log $AWAY $n 6000) -ge 0)) 'True'
+}
+function Poke {
+    $sent = [EngineLog]::Poke()
+    if ($sent -ne 2) { Note "      the input for Windows did not go through ($sent of 2 moves)" }
+}
+
+# The animations, played by an engine with Animations on. The pulse changes once a second, so that reads
+# through the second connection stay rare.
+function Run-AnimationSteps {
+    $script:sa = New-Settings
+    $script:sa.Animations = $true
+    $script:sa.AwayAnimation = 'pulse'
+    $script:ka = New-Object MxBacklight.Keeper($script:sa, [EngineLog]::Sink())
+    $sa = $script:sa
+    $ka = $script:ka
+
+    $n = Count-Log 'animation \w+ started'
+    Expect-Hold '21 start with animations' { $ka.Start() }
+    Check '21 nothing played at the start' ([string](Count-Log 'animation \w+ started')) ([string]$n)
+    $n = Count-Log $AWAY; $ka.Locked = $true
+    Check '22 lock, away started' ([string]((Wait-Log "$AWAY \(Windows is locked\)" $n 6000) -ge 0)) 'True'
+    Check '22 frames change' (Frames-Change) 'True'
+    Check '22 own backlight' (Read-Enabled) '0'
+    Check '22 keys' (Read-Keys) $ALLIN
+    Check '22 status' (@($ka.GetStatus())[0].Animation) 'away'
+    $n = Count-Log $AWAYEND; $ka.DisplayOff = $true; Start-Sleep -Milliseconds 3000
+    Check '23 display off keeps away' ([string](Count-Log $AWAYEND)) ([string]$n)
+    Expect-Release '24 display on' 'paused' { $ka.DisplayOff = $false }
+    Check '24 away ended for the display' ([string]((Last-Log $AWAYEND) -match 'the display is on again')) 'True'
+    Expect-Hold '25 unlock' { $ka.Locked = $false }
+    $n = Count-Log 'animation goodbye started \(the display is off\)'
+    Expect-Release '26 display off at the PC' 'paused' { $ka.DisplayOff = $true }
+    Check '26 goodbye before the light went' ([string]((Count-Log 'animation goodbye started \(the display is off\)') -gt $n)) 'True'
+    Expect-Hold '26b display on' { $ka.DisplayOff = $false }
+
+    # A sleep cuts the goodbye short: the light is handed back before Sleep returns.
+    $g = Count-Log $GOODBYE
+    $ka.DisplayOff = $true
+    Check '27 goodbye started' ([string]((Wait-Log $GOODBYE $g 6000) -ge 0)) 'True'
+    $n = Count-Log $END
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $ka.Sleep(1800)
+    $took = $sw.ElapsedMilliseconds
+    Check '27 handed back before the call returned' ([string]((Count-Log $END) -gt $n)) 'True'
+    Check '27 within 1.9 s' ([string]($took -le 1900)) 'True'
+    Note "      (Sleep returned after $took ms)"
+    Start-Sleep -Milliseconds 300
+    Expect-Free '27'
+    $ka.DisplayOff = $false
+    Expect-Hold '27b wake up' { $ka.WakeUp() }
+
+    # Input on this PC ends the away animations.
+    Lock-Away '28'
+    Expect-Release '28 input' 'paused' { Poke }
+    Check '28 away ended for the input' ([string]((Last-Log $AWAYEND) -match 'input on this PC')) 'True'
+    Expect-Hold '28b unlock' { $ka.Locked = $false }
+
+    # Windows about to sleep: dark at once, no goodbye.
+    Lock-Away '29'
+    $g = Count-Log $GOODBYE
+    Expect-Release '29 sleep soon' 'paused' { $ka.SleepSoon = $true }
+    Check '29 no goodbye' ([string](Count-Log $GOODBYE)) ([string]$g)
+    Check '29 away ended for the sleep' ([string]((Last-Log $AWAYEND) -match 'Windows is about to sleep')) 'True'
+    $ka.SleepSoon = $false
+    Poke
+    Expect-Hold '29b unlock' { $ka.Locked = $false }
+
+    # Time up: the goodbye, then dark until somebody is back.
+    $sa.AwayMaxMinutes = 0.2
+    $g = Count-Log 'animation goodbye started \(after 0\.2 min\)'
+    $o = Count-Log 'away animations: over'
+    $n = Count-Log $END
+    Lock-Away '30'
+    Check '30 time up, goodbye' ([string]((Wait-Log 'animation goodbye started \(after 0\.2 min\)' $g 20000) -ge 0)) 'True'
+    Check '30 away animations over, logged' ([string]((Count-Log 'away animations: over') -gt $o)) 'True'
+    Check '30 handed back' ([string]((Wait-Log $END $n 9000) -ge 0)) 'True'
+    Start-Sleep -Milliseconds 300
+    Expect-Free '30'
+    Poke
+    Expect-Hold '30b unlock' { $ka.Locked = $false }
+    $sa.AwayMaxMinutes = 15
+
+    # Animations switched off in the middle of the away animations.
+    Lock-Away '31'
+    Expect-Release '31 animations off' 'paused' { $sa.Animations = $false; $ka.SettingsChanged() }
+    Check '31 away ended for the setting' ([string]((Last-Log $AWAYEND) -match 'animations switched off')) 'True'
+    $sa.Animations = $true; $ka.SettingsChanged()
+    Expect-Hold '31b unlock' { $ka.Locked = $false }
+
+    # Steady light switched off in the middle of the away animations: they go on, with the keyboard's own backlight on.
+    Lock-Away '32'
+    $sa.SteadyLight = $false; $ka.SettingsChanged()
+    Start-Sleep -Milliseconds 4000
+    Check '32 own backlight back on' (Read-EnabledSettled) '1'
+    Check '32 keys still here' (Read-Keys) $ALLIN
+    Check '32 frames still change' (Frames-Change) 'True'
+    $n = Count-Log $END
+    $r0 = Count-Log 'offSends='
+    $ka.Locked = $false
+    Check '32b unlock, handed back' ([string]((Wait-Log $END $n 9000) -ge 0)) 'True'
+    Check '32b reason logged' ([string]((Last-Log $END) -match '\(animation over\)')) 'True'
+    Start-Sleep -Milliseconds 300
+    Expect-Free '32b'
+    Check '32b refreshed again' ([string]((Wait-Log 'offSends=' $r0 9000) -ge 0)) 'True'
+    $sa.SteadyLight = $true
+    Expect-Hold '32c steady light on again' { $ka.SettingsChanged() }
+
+    # The away animations without steady light, from the start.
+    $r0 = Count-Log 'offSends='
+    $sa.SteadyLight = $false; $ka.SettingsChanged()
+    Check '33 refreshed' ([string]((Wait-Log 'offSends=' $r0 9000) -ge 0)) 'True'
+    Lock-Away '33'
+    Start-Sleep -Milliseconds 1500
+    Check '33 own backlight untouched' (Read-EnabledSettled) '1'
+    Check '33 keys taken' (Read-Keys) $ALLIN
+    Check '33 hidden switch' (Read-Switch) '1'
+    $n = Count-Log $END
+    $ka.Locked = $false
+    Check '33b unlock, handed back' ([string]((Wait-Log $END $n 9000) -ge 0)) 'True'
+    Check '33b reason logged' ([string]((Last-Log $END) -match '\(animation over\)')) 'True'
+    Start-Sleep -Milliseconds 300
+    Expect-Free '33b'
+    $sa.SteadyLight = $true
+    Expect-Hold '33c steady light on again' { $ka.SettingsChanged() }
+
+    # Quick lock and unlock cycles: the hold is back at the end.
+    for ($c = 1; $c -le 5; $c++) {
+        $ka.Locked = $true; Start-Sleep -Milliseconds 1000
+        $ka.Locked = $false; Start-Sleep -Milliseconds 1000
+    }
+    Start-Sleep -Milliseconds 3000
+    Expect-Held '34 quick cycles'
+
+    # Every pattern of the cycle plays without trouble. No reads meanwhile: colors starts after about 17 s.
+    $sa.AwayAnimation = 'cycle'; $sa.AwayCycleSeconds = 5
+    $n = Count-Log 'animation away now colors'
+    Lock-Away '35'
+    Start-Sleep -Seconds 25
+    Expect-Release '35 input' 'paused' { Poke }
+    Check '35 colors played' ([string]((Count-Log 'animation away now colors') -gt $n)) 'True'
+    Expect-Hold '35b unlock' { $ka.Locked = $false }
+    $sa.AwayAnimation = 'pulse'
+
+    # A nearly empty battery plays no animation: the usual pause rules decide.
+    $st = @($ka.GetStatus())
+    if ($st.Count -ge 1 -and $st[0].PowerKnown -and $st[0].ExternalPower) {
+        Note 'INFO  36 skipped: the keyboard is on its cable, and the low battery rule needs it on battery'
+    }
+    else {
+        $sa.SteadyLight = $false; $sa.LowBatteryPercent = 100; $ka.SettingsChanged()
+        Start-Sleep -Milliseconds 2000
+        $n = Count-Log $AWAY
+        $ka.Locked = $true
+        Start-Sleep -Milliseconds 3000
+        Check '36 no away animation at low battery' ([string](Count-Log $AWAY)) ([string]$n)
+        Expect-Free '36'
+        $ka.Locked = $false
+        $sa.LowBatteryPercent = 10; $sa.SteadyLight = $true
+        Expect-Hold '36b' { $ka.SettingsChanged() }
+    }
+
+    # A stop in the middle of the away animations hands everything back.
+    Lock-Away '37'
+    $n = Count-Log $END
+    $ka.Stop()
+    $script:ka = $null
+    Check '37 stop, handed back' ([string]((Count-Log $END) -gt $n)) 'True'
+    Check '37 stop, reason logged' ([string]((Last-Log $END) -match '\(leaving\)')) 'True'
+    Start-Sleep -Milliseconds 300
+    Expect-Free '37'
+}
+
 function Find-Features {
     $script:T = Find-Keyboard
     if ($null -eq $script:T) { throw 'no keyboard found' }
@@ -422,6 +650,30 @@ if ($Stress -gt 0) {
     exit
 }
 
+$script:ka = $null
+if ($AnimationsOnly) {
+    try {
+        Find-Features
+        Expect-Free '0 before'
+        Run-LightTestSteps
+        Run-AnimationSteps
+    }
+    catch {
+        $script:Fails++
+        Note ("ERROR " + $_.Exception.Message + " at line " + $_.InvocationInfo.ScriptLineNumber)
+    }
+    finally {
+        if ($null -ne $script:ka) { try { $script:ka.Stop() } catch { } }
+        if ($null -ne $script:T) {
+            try { Clean-Up } catch { Note ("cleanup failed: " + $_.Exception.Message) }
+            try { $script:T.Link.Dispose() } catch { }
+        }
+        $lost = Count-Log 'did not confirm|stopped answering|refused|engine error'
+        Note ("RESULT: $($script:Checks) checks, $($script:Fails) failed, $lost engine complaints")
+    }
+    exit
+}
+
 $k = $null
 $k2 = $null
 $k3 = $null
@@ -430,25 +682,7 @@ $k5 = $null
 try {
     Find-Features
     Expect-Free '0 before'
-
-    # The light test as frames, and what a visit to another computer leaves behind.
-    $why = ''; $e = 0; $leftOn = $false   # not $left: PowerShell names ignore case, and $LEFT is the log pattern below
-    Check '0a find the light test' ([string]$script:T.FindLightTest([ref]$why)) '1'
-    Check '0a lights listed' (Hex $script:T.LightTestLights 3) '1b 00 07'
-    Check '0a show a frame' ([string]$script:T.LightTestShow([byte[]](0x01, 0, 0x02), [ref]$e)) 'True'
-    Check '0a frame read back' (Read-Test) '01 00 02'
-    [void]$script:T.LightTestShow([byte[]](0xFF, 0xFF, 0xFF), [ref]$e)
-    Check '0a bits outside the list are masked' (Read-Test) '1b 00 07'
-    Check '0a end' ([string]$script:T.LightTestRelease([ref]$e)) 'True'
-    Expect-Free '0a'
-    Set-Switch 1; [void](Req $script:iTest 2 ([byte[]](0x01, 0, 0x04))); Set-Switch 0    # as an Easy-Switch visit leaves it
-    $fresh = [MxBacklight.BacklightTarget]::Probe($script:T.Link, $script:T.Device, 800, 2)
-    Check '0b leftover found' ("$($fresh.LookForLeftover([ref]$leftOn, [ref]$why)) $leftOn") '1 True'
-    Check '0b leftover ended' ([string]$fresh.LightTestRelease([ref]$e)) 'True'
-    Expect-Free '0b'
-    $fresh = [MxBacklight.BacklightTarget]::Probe($script:T.Link, $script:T.Device, 800, 2)
-    Check '0c nothing left' ("$($fresh.LookForLeftover([ref]$leftOn, [ref]$why)) $leftOn") '1 False'
-    Check '0c hidden switch off again' (Read-Switch) '0'
+    Run-LightTestSteps
 
     $s = New-Settings
     $k = New-Object MxBacklight.Keeper($s, [EngineLog]::Sink())
@@ -630,13 +864,15 @@ try {
     Set-Switch 0
     Start-Sleep -Milliseconds 500
     Expect-Free '20 end'
+
+    Run-AnimationSteps
 }
 catch {
     $script:Fails++
     Note ("ERROR " + $_.Exception.Message + " at line " + $_.InvocationInfo.ScriptLineNumber)
 }
 finally {
-    foreach ($e in @($k, $k2, $k3, $k4, $k5)) { if ($null -ne $e) { try { $e.Stop() } catch { } } }
+    foreach ($e in @($k, $k2, $k3, $k4, $k5, $script:ka)) { if ($null -ne $e) { try { $e.Stop() } catch { } } }
     if ($null -ne $script:T) {
         # Whatever happened above, leave the keyboard as it was found.
         try { Clean-Up } catch { Note ("cleanup failed: " + $_.Exception.Message) }

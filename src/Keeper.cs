@@ -130,6 +130,7 @@ namespace MxBacklight
         public long Refreshes;
         public long Failures;
         public DateTime LastRefresh = DateTime.MinValue;
+        public string Animation = "";   // playing right now: away, hello, arrival or goodbye; "" for none
     }
 
     public sealed class Keeper
@@ -210,6 +211,17 @@ namespace MxBacklight
             public double HandsOffUntil;    // no hold before this: an Easy-Switch press sent the keyboard away
             public bool ExpectChanges;      // the settings changed: what the next check changes is no surprise
             public List<string> ReleaseDone = new List<string>();  // what the release at hand has confirmed so far
+
+            public Animation Playing;       // the animation on this keyboard right now; for away, its current pattern
+            public string PlayingName;      // away, hello, arrival or goodbye
+            public double PlayStartAt;      // when the animation, or for away its current pattern, started
+            public long FrameStep = -1;     // the frame last sent, counted over the loops
+            public bool FirstFrame;         // the next frame sent is the first of the animation
+            public byte[] FrameShown;       // the lights of the frame last sent
+            public double NextRepeatAt;     // when the frame that shows is sent again
+            public FlashGuard Guard = new FlashGuard();
+            public bool AfterAnimation;     // an animation ended, and the light was neither held nor handed back since
+            public bool Lit;                // the last thing sent left light on: a hold, a refresh or a frame
         }
 
         // One HID++ interface: a receiver, or one Bluetooth device.
@@ -259,11 +271,40 @@ namespace MxBacklight
         private readonly ManualResetEvent released = new ManualResetEvent(false);
         private bool wasPaused;
         private double nextStatsAt;
+        private volatile bool sleepSoon;
+        private readonly AwayRules away;
+        private volatile Show show = Show.Normal;
+        private string awayWhy = "";        // why the away animations started, for keyboards that join them
+        private int lastInputTick;
+        private static readonly byte[] NoLights = new byte[3];
+        private static readonly byte[] BacklightOnly = new byte[] { Lights.Backlight, 0, 0 };
 
         public Keeper(KeeperSettings settings, Action<string> log)
         {
             this.settings = settings ?? new KeeperSettings();
             this.log = log;
+            away = new AwayRules(this.settings);
+        }
+
+        /// <summary>
+        /// Windows is about to sleep: the away animations stop and the light goes, without a goodbye.
+        /// Meant to be set every second; a change wakes the engine.
+        /// </summary>
+        public bool SleepSoon
+        {
+            get { return sleepSoon; }
+            set
+            {
+                if (sleepSoon == value) return;
+                sleepSoon = value;
+                wake.Set();
+            }
+        }
+
+        /// <summary>What the keyboards show by the away rules: as usual, the away animations, or dark until somebody is back.</summary>
+        public Show Show
+        {
+            get { return show; }
         }
 
         public void Start()
@@ -444,18 +485,31 @@ namespace MxBacklight
                             asleep = false;
                             Log("the PC is in use again");
                         }
+                        UpdateShow();
                         PauseCause cause = Cause;
-                        bool pausedNow = cause != PauseCause.None;
+                        bool pausedNow = PausedNow(cause);
+                        // A user pause or a sleep also cuts a short animation; the other pauses let it finish first.
+                        bool cutShort = cause == PauseCause.User || cause == PauseCause.Sleep;
                         if (pausedNow != wasPaused)
                         {
                             wasPaused = pausedNow;
-                            Log(pausedNow ? PauseText(cause) : "resumed");
+                            Log(pausedNow ? (show == Show.Dark ? "paused: the away animations are over" : PauseText(cause)) : "resumed");
                             foreach (Port p in ports)
                             {
                                 foreach (Slot s in p.Slots)
                                 {
-                                    if (pausedNow) Release(p, s, "paused");
-                                    else s.NextPulseAt = 0;
+                                    if (!pausedNow) s.NextPulseAt = 0;
+                                    else if (cutShort || !PlaysShort(s)) Release(p, s, "paused");
+                                }
+                            }
+                        }
+                        if (cutShort)
+                        {
+                            foreach (Port p in ports)
+                            {
+                                foreach (Slot s in p.Slots)
+                                {
+                                    if (s.Target != null && s.Playing != null) Release(p, s, "paused");
                                 }
                             }
                         }
@@ -478,34 +532,7 @@ namespace MxBacklight
                                 {
                                     if (now >= s.NextProbeAt && !RefreshDueWithin(1200)) ProbeSlot(p, s);
                                 }
-                                else if (pausedNow)
-                                {
-                                    // A light test whose end the keyboard has not confirmed must not stay on through the pause.
-                                    if (NeedsRelease(p, s)) Release(p, s, "paused");
-                                }
-                                else
-                                {
-                                    // The power source decides whether and how often to refresh: ask it first.
-                                    if (!s.PowerKnown && now >= s.NextPowerCheckAt) CheckPower(p, s);
-                                    if (s.Target == null || p.Link.Broken) continue;
-                                    bool wanted = Wanted(s);
-                                    if (NeedsRelease(p, s) && !HoldWanted(s))
-                                    {
-                                        Release(p, s, BatteryLow(s) ? "the battery is low"
-                                            : (!wanted ? "this power source is left to the keyboard"
-                                            : (settings.SteadyLight ? "this keyboard is refreshed instead" : "steady light was switched off")));
-                                        // Not confirmed yet: nothing else is sent to this keyboard until it is.
-                                        if (s.Target == null || p.Link.Broken || NeedsRelease(p, s)) continue;
-                                    }
-                                    now = HidppLink.NowMs;
-                                    if (wanted && now >= s.NextPulseAt && now >= s.HandsOffUntil)
-                                    {
-                                        int steady = SteadyChoice(p, s);
-                                        if (steady > 0) Hold(p, s);
-                                        else if (steady == 0) Refresh(p, s);
-                                    }
-                                    else if (PowerCheckDue(s, now)) CheckPower(p, s);
-                                }
+                                else Tend(p, s, cause, pausedNow);
                             }
                             if (!p.Link.Broken) CloseIfUseless(p);
                         }
@@ -527,17 +554,85 @@ namespace MxBacklight
             }
         }
 
+        // One keyboard, once a round: an animation, the pause, or the hold or refresh as the settings say.
+        private void Tend(Port p, Slot s, PauseCause cause, bool pausedNow)
+        {
+            double now = HidppLink.NowMs;
+            if (s.Playing != null && !settings.Animations) EndAnimation(p, s, "animations switched off");
+
+            // A short animation plays to its end, also through the pause it comes before.
+            if (PlaysShort(s))
+            {
+                PlayStep(p, s);
+                if (s.Target == null || p.Link.Broken || s.Playing != null) return;
+            }
+
+            if (show == Show.Away && settings.Animations)
+            {
+                if (!s.PowerKnown && now >= s.NextPowerCheckAt) CheckPower(p, s);
+                if (s.Target == null || p.Link.Broken) return;
+                if (MayAnimate(p, s))
+                {
+                    if (s.Playing == null) StartAway(p, s);
+                    if (s.Playing != null)
+                    {
+                        PlayStep(p, s);
+                        return;
+                    }
+                }
+                if (s.Target == null || p.Link.Broken) return;
+            }
+            // Away animations this keyboard may no longer play.
+            if (s.Playing != null) EndAnimation(p, s, NoAnimationWhy(s));
+
+            // A keyboard that does not play the away animations follows the usual pause rules.
+            if (pausedNow || (show == Show.Away && cause != PauseCause.None))
+            {
+                s.Lit = false;
+                // A light test whose end the keyboard has not confirmed must not stay on through the pause.
+                if (NeedsRelease(p, s)) Release(p, s, "paused");
+                return;
+            }
+
+            // The power source decides whether and how often to refresh: ask it first.
+            if (!s.PowerKnown && now >= s.NextPowerCheckAt) CheckPower(p, s);
+            if (s.Target == null || p.Link.Broken) return;
+            bool wanted = Wanted(s);
+            if (!wanted) s.Lit = false;
+            if (NeedsRelease(p, s) && !HoldWanted(s))
+            {
+                Release(p, s, BatteryLow(s) ? "the battery is low"
+                    : (!wanted ? "this power source is left to the keyboard"
+                    : (s.AfterAnimation ? "animation over"
+                    : (settings.SteadyLight ? "this keyboard is refreshed instead" : "steady light was switched off"))));
+                // Not confirmed yet: nothing else is sent to this keyboard until it is.
+                if (s.Target == null || p.Link.Broken || NeedsRelease(p, s)) return;
+            }
+            now = HidppLink.NowMs;
+            if (wanted && now >= s.NextPulseAt && now >= s.HandsOffUntil)
+            {
+                int steady = SteadyChoice(p, s);
+                if (steady > 0) Hold(p, s);
+                else if (steady == 0) Refresh(p, s);
+            }
+            else if (PowerCheckDue(s, now)) CheckPower(p, s);
+        }
+
         // How long the engine can sleep before something is due.
         private int NextWaitMs(double nextScan)
         {
             double due = Math.Min(nextScan, nextStatsAt);
-            bool pausedNow = PausedNow();
+            PauseCause cause = Cause;
+            bool pausedNow = PausedNow(cause);
+            // In the away animations, a keyboard that does not play them follows the usual pause rules.
+            bool awayPause = show == Show.Away && cause != PauseCause.None;
             foreach (Port p in ports)
             {
                 foreach (Slot s in p.Slots)
                 {
                     if (s.Target == null) due = Math.Min(due, s.NextProbeAt);
-                    else if (!pausedNow)
+                    else if (s.Playing != null) due = Math.Min(due, s.NextPulseAt);   // also while paused
+                    else if (!pausedNow && !awayPause)
                     {
                         double next = Math.Max(s.NextPulseAt, s.HandsOffUntil);
                         if (!Wanted(s)) due = Math.Min(due, s.NextPowerCheckAt);
@@ -555,7 +650,14 @@ namespace MxBacklight
 
         private bool PausedNow()
         {
-            return Cause != PauseCause.None;
+            return PausedNow(Cause);
+        }
+
+        // Dark pauses every keyboard; the away animations pause none of them as a whole (see Tend).
+        private bool PausedNow(PauseCause cause)
+        {
+            Show now = show;
+            return now == Show.Dark || (now == Show.Normal && cause != PauseCause.None);
         }
 
         private static string PauseText(PauseCause cause)
@@ -578,8 +680,8 @@ namespace MxBacklight
             {
                 foreach (Slot s in p.Slots)
                 {
-                    // A hold that is a moment late does no harm: only a refresh has to be on time.
-                    if (s.Target != null && !s.Holding && Wanted(s) && s.NextPulseAt <= limit) return true;
+                    // A hold or an animation that is a moment late does no harm: only a refresh has to be on time.
+                    if (s.Target != null && !s.Holding && s.Playing == null && Wanted(s) && s.NextPulseAt <= limit) return true;
                 }
             }
             return false;
@@ -724,6 +826,7 @@ namespace MxBacklight
                 s.OwnLightLogged = false;
                 s.KeysLogged = false;
                 s.HandsOffUntil = 0;
+                ResetAnimation(s);
                 s.NextPowerCheckAt = 0;             // first find out whether it is on the cable
                 s.NextPulseAt = 0;                  // then refresh right away, if that power source is to be kept lit
                 Log(string.Format(CultureInfo.InvariantCulture,
@@ -813,6 +916,7 @@ namespace MxBacklight
             s.Holding = false;
             s.SteadyChecked = false;
             s.SteadyCapable = false;
+            ResetAnimation(s);
             s.State = SlotState.Offline;
             s.OfflineSince = HidppLink.NowMs;
             s.NextProbeAt = HidppLink.NowMs + 1000;
@@ -873,29 +977,44 @@ namespace MxBacklight
         private int SteadyChoice(Port p, Slot s)
         {
             if (!settings.SteadyLight) return 0;
-            if (!s.SteadyChecked)
+            if (AskLightTest(p, s) < 0) return -1;
+            if (!s.SteadyCapable) return 0;
+            return BatteryLow(s) ? -1 : 1;      // battery low: the next round finds this keyboard not wanted
+        }
+
+        // Whether this keyboard has the factory light test: 1 = yes, 0 = no, -1 = no answer, ask again.
+        // Asked once per keyboard found; steady light and the animations both need it.
+        private int AskLightTest(Port p, Slot s)
+        {
+            if (s.SteadyChecked) return s.SteadyCapable ? 1 : 0;
+            string why;
+            Mark(p, s, Open.Test);          // looking for the test already switches the hidden features on
+            int found = s.Target.FindLightTest(out why);
+            if (found < 0)
             {
-                string why;
-                Mark(p, s, Open.Test);          // looking for the test already switches the hidden features on
-                int found = s.Target.FindLightTest(out why);
-                if (found < 0)
-                {
-                    Trouble(p, s, "no answer about the factory light test", HidppLink.ErrTimeout);
-                    return -1;
-                }
-                if (found == 0) Unmark(p, s, Open.Test);
-                s.SteadyChecked = true;
-                s.SteadyCapable = found == 1;
+                Trouble(p, s, "no answer about the factory light test", HidppLink.ErrTimeout);
+                return -1;
+            }
+            if (found == 0) Unmark(p, s, Open.Test);
+            s.SteadyChecked = true;
+            s.SteadyCapable = found == 1;
+            if (settings.SteadyLight)
+            {
                 Log(Label(s) + (s.SteadyCapable
                     ? ": has the factory light test, so its light can be held steadily"
                     : ": steady light is not possible (" + why + "), refreshing instead"));
-                if (settings.Verbose && s.Target.LightTestFound != null)
-                {
-                    Log(Label(s) + ": it came with " + s.Target.LightTestFound);
-                }
             }
-            if (!s.SteadyCapable) return 0;
-            return BatteryLow(s) ? -1 : 1;      // battery low: the next round finds this keyboard not wanted
+            else
+            {
+                Log(Label(s) + (s.SteadyCapable
+                    ? ": has the factory light test, so it can play animations"
+                    : ": animations are not possible (" + why + ")"));
+            }
+            if (settings.Verbose && s.Target.LightTestFound != null)
+            {
+                Log(Label(s) + ": it came with " + s.Target.LightTestFound);
+            }
+            return found;
         }
 
         // Keeps the light on through the factory light test. The first command switches the light on.
@@ -910,6 +1029,16 @@ namespace MxBacklight
             BacklightTarget t = s.Target;
             int error;
             bool starting = !s.Holding;
+            if (settings.Animations)
+            {
+                // Right after an animation the backlight may have just come on: no new switch-on too soon after it.
+                double earliest = s.Guard.EarliestSend(BacklightOnly, HidppLink.NowMs);
+                if (earliest > HidppLink.NowMs)
+                {
+                    s.NextPulseAt = earliest;
+                    return;
+                }
+            }
             Mark(p, s, Open.Test);
             if (!t.LightTestHold(out error))
             {
@@ -930,6 +1059,9 @@ namespace MxBacklight
             }
             bool rearmed = t.Rearmed;
             double now = HidppLink.NowMs;
+            s.Guard.Sent(BacklightOnly, now);
+            s.Lit = true;
+            s.AfterAnimation = false;
             s.Failures = 0;
             s.HoldCommands++;
             s.LastOk = DateTime.Now;
@@ -974,8 +1106,14 @@ namespace MxBacklight
             int error;
             Mark(p, s, Open.OwnLight);
             // The own backlight going off may take the light down for a moment: the light test command
-            // right after the write brings it straight back.
-            Action relight = delegate { int ignored; t.LightTestHold(out ignored); };
+            // right after the write brings it straight back. During an animation that is the frame that shows.
+            Action relight = delegate
+            {
+                int ignored;
+                byte[] frame = s.Playing != null ? s.FrameShown : null;
+                if (frame != null) t.LightTestShow(frame, out ignored);
+                else t.LightTestHold(out ignored);
+            };
             if (!t.SetOwnLight(false, relight, out changed, out error))
             {
                 s.NextOwnCheckAt = HidppLink.NowMs + 1000;     // no answer: again soon
@@ -1110,6 +1248,304 @@ namespace MxBacklight
             PublishStatus();
         }
 
+        // ---- animations ---------------------------------------------------------------------
+        //
+        // The animations play frames of the light map through the factory light test (see Animations.cs and
+        // BacklightTarget.LightTestShow). The away rules decide, once a round and for the whole PC, whether the
+        // away animations play, whether the light goes dark until somebody is back, and when the goodbye plays.
+        // Each keyboard then plays what it may: one that may not animate follows the usual rules.
+
+        // The away rules, once a round, before the pause rules: they decide whether the pause applies at all.
+        private void UpdateShow()
+        {
+            ShowFacts f = new ShowFacts();
+            f.NowMs = HidppLink.NowMs;
+            LASTINPUTINFO info = new LASTINPUTINFO();
+            info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+            if (GetLastInputInfo(ref info))
+            {
+                lastInputTick = unchecked((int)info.dwTime);
+                f.IdleMs = unchecked((uint)Environment.TickCount - info.dwTime);
+            }
+            f.LastInputTick = lastInputTick;
+            f.Locked = locked;
+            f.DisplayOff = displayOff;
+            f.Paused = paused;
+            f.Asleep = asleep;
+            f.SleepSoon = sleepSoon;
+            away.Next(f);
+            Show next = away.Show;
+
+            // Who shows light now, before the away animations end: the goodbye plays on those.
+            List<KeyValuePair<Port, Slot>> goodbye = null;
+            if (away.GoodbyeNow)
+            {
+                goodbye = new List<KeyValuePair<Port, Slot>>();
+                foreach (Port p in ports)
+                {
+                    foreach (Slot s in p.Slots)
+                    {
+                        if (s.Target != null && (s.Playing != null || s.Holding || s.Lit)) goodbye.Add(new KeyValuePair<Port, Slot>(p, s));
+                    }
+                }
+            }
+
+            if (away.Changed)
+            {
+                if (next == Show.Away)
+                {
+                    awayWhy = away.Why;
+                    Log("away animations: on (" + away.Why + ")");
+                }
+                else if (next == Show.Dark) Log("away animations: over, the light goes until somebody is back (" + away.Why + ")");
+                else Log("away animations: off (" + away.Why + ")");
+            }
+            show = next;
+            if (away.Changed && next != Show.Away)
+            {
+                foreach (Port p in ports)
+                {
+                    foreach (Slot s in p.Slots)
+                    {
+                        if (s.Target != null && s.Playing != null && s.Playing.Loops) EndAnimation(p, s, away.Why);
+                    }
+                }
+            }
+
+            if (goodbye == null) return;
+            foreach (KeyValuePair<Port, Slot> g in goodbye)
+            {
+                Port p = g.Key;
+                Slot s = g.Value;
+                if (s.Target == null || p.Link.Broken || PlaysShort(s)) continue;
+                if (!MayAnimate(p, s)) continue;
+                if (s.Playing != null) EndAnimation(p, s, away.Why);
+                StartAnimation(s, AnimationLibrary.Goodbye, "goodbye", away.Why);
+            }
+        }
+
+        private static bool PlaysShort(Slot s)
+        {
+            return s.Target != null && s.Playing != null && !s.Playing.Loops;
+        }
+
+        // Whether this keyboard may play an animation now. Asks the keyboard for its light test if that was never asked.
+        private bool MayAnimate(Port p, Slot s)
+        {
+            if (!settings.Animations || !Wanted(s)) return false;
+            if (AnimationBatteryLow(s)) return false;
+            if (HidppLink.NowMs < s.HandsOffUntil) return false;
+            return AskLightTest(p, s) == 1;
+        }
+
+        // On battery the animations stop where steady light would: typing matters more than light.
+        private bool AnimationBatteryLow(Slot s)
+        {
+            return !OnCable(s) && s.BatteryPercent >= 1 && s.BatteryPercent <= settings.LowBatteryPercent;
+        }
+
+        // Why a keyboard stops the away animations while they go on elsewhere.
+        private string NoAnimationWhy(Slot s)
+        {
+            if (!settings.Animations) return "animations switched off";
+            if (show != Show.Away) return "the away animations are over";
+            if (BatteryLow(s) || AnimationBatteryLow(s)) return "the battery is low";
+            if (!Wanted(s)) return "this power source is left to the keyboard";
+            if (HidppLink.NowMs < s.HandsOffUntil) return "the keyboard is on its way to another computer";
+            if (s.SteadyChecked && !s.SteadyCapable) return "the keyboard has no light test";
+            return "the keyboard did not answer";
+        }
+
+        private void StartAway(Port p, Slot s)
+        {
+            Animation a = AwayPattern(s, false);
+            if (a == null) return;      // no away animation chosen
+            StartAnimation(s, a, "away", awayWhy);
+            if (settings.Verbose) Log(Label(s) + ": animation away now " + a.Name);
+        }
+
+        // The pattern of the away animations: the one chosen, or for the cycle the current one, or the next
+        // once the cycle time is over. Null when none is chosen.
+        private Animation AwayPattern(Slot s, bool cycleOver)
+        {
+            string name = (settings.AwayAnimation ?? "cycle").Trim();
+            if (!string.Equals(name, "cycle", StringComparison.OrdinalIgnoreCase)) return AnimationLibrary.Find(name);
+            Animation[] list = AnimationLibrary.Away;
+            int i = s.Playing != null && s.Playing.Loops ? Array.IndexOf(list, s.Playing) : -1;
+            if (i < 0) return list[0];
+            return cycleOver ? list[(i + 1) % list.Length] : list[i];
+        }
+
+        private void StartAnimation(Slot s, Animation a, string name, string why)
+        {
+            s.Playing = a;
+            s.PlayingName = name;
+            s.PlayStartAt = HidppLink.NowMs;
+            s.FrameStep = -1;
+            s.FirstFrame = true;
+            s.FrameShown = null;
+            s.NextRepeatAt = 0;
+            s.NextPulseAt = 0;
+            Log(Label(s) + ": animation " + name + " started (" + why + ")");
+            PublishStatus();
+        }
+
+        // Sends the frame that is due, repeats the one that shows, or ends a short animation at its end.
+        // The next round is due at the next frame or the next repeat, whichever comes first.
+        private void PlayStep(Port p, Slot s)
+        {
+            BacklightTarget t = s.Target;
+            double now = HidppLink.NowMs;
+            Animation a = s.Playing;
+            double elapsed = now - s.PlayStartAt;
+            if (a.Loops && a.LengthMs > 0 && elapsed >= a.LengthMs)
+            {
+                // At the end of a loop the away animations may change their pattern.
+                double boundary = Math.Floor(elapsed / a.LengthMs) * a.LengthMs;
+                Animation next = AwayPattern(s, boundary >= settings.AwayCycleSeconds * 1000.0);
+                if (next == null)
+                {
+                    EndAnimation(p, s, "no away animation chosen");
+                    return;
+                }
+                if (next != a)
+                {
+                    s.Playing = next;
+                    s.PlayStartAt += boundary;
+                    if (now - s.PlayStartAt >= next.LengthMs) s.PlayStartAt = now;     // far behind: start it now
+                    s.FrameStep = -1;
+                    a = next;
+                    elapsed = now - s.PlayStartAt;
+                    if (settings.Verbose) Log(Label(s) + ": animation away now " + a.Name);
+                }
+            }
+            int i = a.FrameAt(elapsed);
+            if (i < 0)
+            {
+                EndAnimation(p, s, "played to its end");
+                return;
+            }
+            double loops = a.Loops && a.LengthMs > 0 ? Math.Floor(elapsed / a.LengthMs) : 0;
+            double frameEnd = s.PlayStartAt + loops * a.LengthMs;
+            for (int k = 0; k <= i; k++) frameEnd += Math.Max(0, a.Frames[k].Ms);
+            long step = (long)loops * a.Frames.Length + i;
+
+            if (step != s.FrameStep || now >= s.NextRepeatAt)
+            {
+                byte[] lights = a.Frames[i].ToBytes();
+                double earliest = s.Guard.EarliestSend(lights, now);
+                if (earliest > now)
+                {
+                    // Too soon after the last switch-on: wait, or let this frame go if its time runs out first.
+                    s.NextPulseAt = Math.Min(earliest, frameEnd);
+                    return;
+                }
+                int error;
+                Mark(p, s, Open.Test);
+                if (!t.LightTestShow(lights, out error))
+                {
+                    if (BacklightTarget.Refused(error))
+                    {
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "{0}: the keyboard refused the light test command (error {1}), so it plays no animations", Label(s), error));
+                        s.SteadyCapable = false;
+                        EndAnimation(p, s, "the keyboard refused the light test");
+                        return;
+                    }
+                    Trouble(p, s, "the keyboard did not confirm an animation frame", error);
+                    return;
+                }
+                double sentAt = HidppLink.NowMs;
+                bool first = s.FirstFrame;
+                bool rearmed = t.Rearmed;
+                s.Guard.Sent(lights, sentAt);
+                s.FirstFrame = false;
+                s.FrameStep = step;
+                s.FrameShown = lights;
+                s.NextRepeatAt = sentAt + settings.SteadyRepeatSeconds * 1000.0;
+                s.Lit = true;
+                s.Failures = 0;
+                s.HoldCommands++;
+                s.LastOk = DateTime.Now;
+                if (first) s.ReleaseDone.Clear();
+                if (rearmed && !first)
+                {
+                    Log(Label(s) + ": the keyboard had forgotten the light test (switched off and on, or back from another computer), the animation goes on");
+                }
+                if (first || rearmed || sentAt >= s.NextOwnCheckAt)
+                {
+                    bool expected = first || rearmed || s.ExpectChanges;
+                    s.ExpectChanges = false;
+                    s.NextOwnCheckAt = sentAt + OwnCheckEveryMs;
+                    OwnLightAndKeysWhilePlaying(p, s, expected);
+                    if (s.Target == null || p.Link.Broken || s.Playing == null) return;
+                }
+                else if (!settings.SteadyLight) OwnLightBackOn(p, s);
+                if (s.Target == null || p.Link.Broken) return;
+            }
+            s.NextPulseAt = Math.Min(frameEnd, s.NextRepeatAt);
+            if (HidppLink.NowMs >= s.NextPowerCheckAt) CheckPower(p, s);
+        }
+
+        // With steady light an animation works as a hold: the own backlight off, the Easy-Switch keys here.
+        // Without it, the own backlight is the keyboard's, and the keys come here only for the away animations,
+        // which may last long enough for someone to change computers.
+        private void OwnLightAndKeysWhilePlaying(Port p, Slot s, bool expected)
+        {
+            if (settings.SteadyLight)
+            {
+                KeepOwnLightOff(p, s, expected);
+                if (s.Target == null || p.Link.Broken) return;
+                TakeSwitchKeys(p, s, expected);
+                return;
+            }
+            OwnLightBackOn(p, s);
+            if (s.Target == null || p.Link.Broken) return;
+            if (s.Playing != null && s.Playing.Loops) TakeSwitchKeys(p, s, expected);
+        }
+
+        // An own backlight this program switched off goes back on when steady light is off. No answer: at the next frame.
+        private void OwnLightBackOn(Port p, Slot s)
+        {
+            BacklightTarget t = s.Target;
+            if (!t.OwnLightOff && !IsOpen(p, s, Open.OwnLight)) return;
+            bool changed;
+            int error;
+            if (!t.SetOwnLight(true, null, out changed, out error)) return;
+            Unmark(p, s, Open.OwnLight);
+            if (changed) Log(Label(s) + ": its own backlight is on again, steady light is off");
+        }
+
+        // The animation is over. With steady light the hold goes on; without it, the main loop hands the light back
+        // ("animation over") and refreshes. After a goodbye the pause decides.
+        private void EndAnimation(Port p, Slot s, string why)
+        {
+            if (s.Playing == null) return;
+            Log(Label(s) + ": animation " + s.PlayingName + " ended (" + why + ")");
+            StopPlaying(s);
+            s.AfterAnimation = true;
+            s.NextPulseAt = 0;
+            PublishStatus();
+        }
+
+        private static void StopPlaying(Slot s)
+        {
+            s.Playing = null;
+            s.PlayingName = null;
+            s.FrameStep = -1;
+            s.FirstFrame = false;
+            s.FrameShown = null;
+            s.NextRepeatAt = 0;
+        }
+
+        private static void ResetAnimation(Slot s)
+        {
+            StopPlaying(s);
+            s.Guard = new FlashGuard();
+            s.AfterAnimation = false;
+            s.Lit = false;
+        }
+
         private static string Key(Port p, Slot s)
         {
             return p.Interface + "#" + s.Device.ToString(CultureInfo.InvariantCulture);
@@ -1154,7 +1590,20 @@ namespace MxBacklight
         private void Release(Port p, Slot s, string why)
         {
             BacklightTarget t = s.Target;
-            if (t == null || !NeedsRelease(p, s)) return;
+            if (t == null) return;
+            if (s.Playing != null)
+            {
+                Log(Label(s) + ": animation " + s.PlayingName + " ended (" + why + ")");
+                StopPlaying(s);
+                PublishStatus();
+            }
+            s.Lit = false;
+            s.Guard.Sent(NoLights, HidppLink.NowMs);
+            if (!NeedsRelease(p, s))
+            {
+                s.AfterAnimation = false;
+                return;
+            }
             if (s.Holding)
             {
                 s.Holding = false;
@@ -1244,6 +1693,7 @@ namespace MxBacklight
             if (done)
             {
                 s.ReleaseFailures = 0;
+                s.AfterAnimation = false;
                 if (did.Count > 0) Log(Label(s) + ": " + string.Join(", ", did.ToArray()) + " (" + why + ")");
                 did.Clear();
                 return;
@@ -1424,6 +1874,8 @@ namespace MxBacklight
             s.Refreshes++;
             s.LastOk = DateTime.Now;
             s.LastOnAt = HidppLink.NowMs;
+            s.Lit = true;
+            s.AfterAnimation = false;
             s.NextPulseAt = Math.Max(s.LastOnAt + IntervalMs(s) - (battery ? WakeLeadMs : 0), s.LastOnAt + 500);
             if (first) PublishStatus();
             if (HidppLink.NowMs >= s.NextPowerCheckAt) CheckPower(p, s);
@@ -1644,6 +2096,7 @@ namespace MxBacklight
                     k.Refreshes = s.Refreshes;
                     k.Failures = s.TotalFailures;
                     k.LastRefresh = s.LastOk;
+                    k.Animation = s.Playing != null ? (s.PlayingName ?? "") : "";
                     list.Add(k);
                 }
             }
