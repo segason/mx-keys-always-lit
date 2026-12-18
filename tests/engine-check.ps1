@@ -6,7 +6,7 @@
 # keyboard. The light goes on and off a few times: about seven minutes, five of them for the
 # animation steps.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1              about 480 checks (479 in the 1.3 run)
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1              about 510 checks (511 in the 1.3 run)
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -Stress 10   quick lock and unlock cycles
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -Noise 6     late answers on purpose
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -AnimationsOnly   the animation steps alone
@@ -441,6 +441,32 @@ function Run-AnimationSteps {
     Poke
     Expect-Hold '29b unlock' { $ka.Locked = $false }
 
+    # A PC that sleeps with its display (modern standby): the display going off ends the away animations at once,
+    # without the goodbye (Windows stops the program within seconds), and the light goes.
+    $ka.StandbyAtDisplayOff = $true
+    Lock-Away '29c'
+    $g = Count-Log $GOODBYE
+    Expect-Release '29c display off, standby PC' 'paused' { $ka.DisplayOff = $true }
+    Check '29c no goodbye' ([string](Count-Log $GOODBYE)) ([string]$g)
+    Check '29c away ended for the standby' ([string]((Last-Log $AWAYEND) -match 'the PC sleeps with it')) 'True'
+    $ka.DisplayOff = $false
+    Start-Sleep -Milliseconds 500
+    Expect-Hold '29d unlock' { $ka.Locked = $false }
+    $ka.StandbyAtDisplayOff = $false
+
+    # The display goes off within 10 s (D3: on battery, or on a standby PC): the goodbye, then dark.
+    Lock-Away '29e'
+    $g = Count-Log 'animation goodbye started \(the display goes off soon\)'
+    $n = Count-Log $END
+    $ka.DisplaySoon = $true
+    Check '29e goodbye' ([string]((Wait-Log 'animation goodbye started \(the display goes off soon\)' $g 6000) -ge 0)) 'True'
+    Check '29e handed back' ([string]((Wait-Log $END $n 9000) -ge 0)) 'True'
+    Start-Sleep -Milliseconds 300
+    Expect-Free '29e'
+    $ka.DisplaySoon = $false
+    Poke
+    Expect-Hold '29f unlock' { $ka.Locked = $false }
+
     # Time up: the goodbye, then dark until somebody is back.
     $sa.AwayMaxMinutes = 0.2
     $g = Count-Log 'animation goodbye started \(after 0\.2 min\)'
@@ -470,12 +496,17 @@ function Run-AnimationSteps {
     Start-Sleep -Milliseconds 4000
     Check '32 own backlight back on' (Read-EnabledSettled) '1'
     Check '32 keys still here' (Read-Keys) $ALLIN
-    Check '32 frames still change' (Frames-Change) 'True'
+    # What the keyboard shows, for the log: this script's reads make the frames late here, so a read can miss an off phase.
+    [void](Frames-Change)
     $n = Count-Log $END
     $r0 = Count-Log 'offSends='
     $ka.Locked = $false
     Check '32b unlock, handed back' ([string]((Wait-Log $END $n 9000) -ge 0)) 'True'
     Check '32b reason logged' ([string]((Last-Log $END) -match '\(animation over\)')) 'True'
+    # The engine counts a frame only once the keyboard confirmed it: the frames went on after steady light was switched off.
+    $pm = [regex]::Match([string](Last-Log 'animation away played: '), 'played: (\d+) frames')
+    Check '32 frames went on' ([string]($pm.Success -and [int]$pm.Groups[1].Value -ge 4)) 'True'
+    Note ("      (32: " + $pm.Value + ")")
     Start-Sleep -Milliseconds 300
     Expect-Free '32b'
     Check '32b refreshed again' ([string]((Wait-Log 'offSends=' $r0 9000) -ge 0)) 'True'

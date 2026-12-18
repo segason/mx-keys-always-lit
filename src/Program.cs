@@ -416,6 +416,28 @@ Verbose = no
             return Read(VideoGroup, locked ? DisplayTimeoutLocked : DisplayTimeout, onBattery);
         }
 
+        [DllImport("powrprof.dll")]
+        [return: MarshalAs(UnmanagedType.U1)]
+        private static extern bool GetPwrCapabilities([Out] byte[] capabilities);
+
+        /// <summary>
+        /// Whether the PC has modern standby (S0 low power idle): it then sleeps when its display goes off, on the charger
+        /// too, and Windows stops desktop programs within seconds. AoAc of SYSTEM_POWER_CAPABILITIES, byte 20 of 76.
+        /// </summary>
+        public static bool ModernStandby()
+        {
+            try
+            {
+                byte[] caps = new byte[128];
+                if (!GetPwrCapabilities(caps)) return false;
+                return caps[20] != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static int Read(Guid group, Guid setting, bool onBattery)
         {
             IntPtr active = IntPtr.Zero;
@@ -588,6 +610,7 @@ Verbose = no
         private bool closing;
         private bool displayKnown;
         private bool lidClosed;
+        private bool modernStandby;         // Windows sleeps when the display goes off, on the charger too
         private bool lidKnown;              // Windows reported the lid once: its first report is the state as found
         private double lidClosedAt = -1;    // when the lid was closed while the program ran; -1 when open or closed before
 
@@ -614,6 +637,9 @@ Verbose = no
             bool firstRun;
             settings = SettingsFile.Load(settingsPath, log.Write, out firstRun);
             keeper = new Keeper(settings, log.Write);
+            modernStandby = PowerPlan.ModernStandby();
+            keeper.StandbyAtDisplayOff = modernStandby;
+            if (modernStandby) log.Write("this PC sleeps when its display goes off (modern standby): the away animations end before the display does");
 
             iconOn = MakeIcon(true);
             iconOff = MakeIcon(false);
@@ -784,8 +810,9 @@ Verbose = no
         }
 
         // Whether Windows is about to sleep (SleepComing): the lid was just closed and closing it does something, or the
-        // idle time comes within 10 s of the sleep timeout, or (D3) on battery of the display timeout. Each value is
-        // read for the current power source.
+        // idle time comes within 10 s of the sleep timeout. And whether the display goes off within 10 s (D3): asked on
+        // battery, and on a PC with modern standby, which sleeps with its display. Each value is read for the current
+        // power source.
         private void CheckSleepSoon()
         {
             if (closing) return;
@@ -794,12 +821,21 @@ Verbose = no
             double lidFor = lidClosed && lidClosedAt >= 0 ? (HidppLink.NowMs - lidClosedAt) / 1000.0 : -1;
             int lidAction = lidFor >= 0 ? PowerPlan.LidAction(battery) : 0;
             int sleep = PowerPlan.SleepTimeoutSeconds(battery);
-            int display = battery ? PowerPlan.DisplayTimeoutSeconds(true, keeper.Locked) : -1;
-            string why = SleepComing.Why(lidFor, lidAction, sleep, display, idle);
+            string why = SleepComing.Why(lidFor, lidAction, sleep, idle);
             bool soon = why != null;
-            if (soon == keeper.SleepSoon) return;
-            if (settings.Verbose) log.Write(soon ? "sleep coming: " + why : "sleep no longer coming");
-            keeper.SleepSoon = soon;
+            if (soon != keeper.SleepSoon)
+            {
+                if (settings.Verbose) log.Write(soon ? "sleep coming: " + why : "sleep no longer coming");
+                keeper.SleepSoon = soon;
+            }
+            int display = battery || modernStandby ? PowerPlan.DisplayTimeoutSeconds(battery, keeper.Locked) : -1;
+            string displayWhy = SleepComing.DisplayWhy(display, idle, battery);
+            bool displaySoon = displayWhy != null;
+            if (displaySoon != keeper.DisplaySoon)
+            {
+                if (settings.Verbose) log.Write(displaySoon ? "display going off: " + displayWhy : "the display no longer going off");
+                keeper.DisplaySoon = displaySoon;
+            }
         }
 
         private static double IdleSeconds()

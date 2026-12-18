@@ -211,6 +211,12 @@ Besides the start of the log, the keyboard's interface was listed 9 times:
 
 Not measured. Whether Windows counts input on the lock screen (step e) stays open; the design's fallback covers both answers. How long the program runs after the display goes off on battery (steps f to h) is not known on either laptop: this laptop's battery reads 0 % and does not charge, so it cannot run on battery. The other laptop's power settings were not read.
 
+Seen in the guided session of 2026-12-18 (build 7516d5b, this laptop, on its charger):
+
+- **Input on the lock screen does not count.** Keys pressed on the lock screen did not end the away animations; they went on until the unlock (16:42:05 to 16:44:25).
+- **This laptop has modern standby, and it sleeps with its display, on the charger too.** The display was switched off at 16:46:28 (`SC_MONITORPOWER`). The System log has Kernel-Power 506 "entering Modern Standby" at 16:46:28, a short exit at 16:46:30 during which Windows locked, entry again at 16:46:30, and exit (507) at 16:46:44 at the next input. The program logged the lock at 16:46:30.116 and started the away animations, then nothing until 16:46:44: no first frame in 14 s, so Windows had stopped it. The keyboard kept the light test it had, the hold's backlight. `powercfg /a` lists "Standby (S0 Low Power Idle)", and `GetPwrCapabilities` reports AoAc. The power button is set to sleep on both power sources, which on this laptop is the same standby.
+- **The hello and the arrival come while the radio is slow.** They start within 2 s of a connect; their frames came up to 1 s late and 1 or 2 of 4 were skipped. The owner saw nothing wrong.
+
 ## Decisions D1 to D3
 
 **D1, what plays when a keyboard is found** (Task 8). The first rule that fits decides:
@@ -232,4 +238,4 @@ Task 8 can write D1 as a function of these facts (handed away, a leftover, secon
 
 **D2** = 10 (`SleepMarginSeconds`). Not measured; the plan's default.
 
-**D3** = yes. Not measured; yes is the safe side. On battery the away cycle then also ends before the display timeout, without the goodbye (as before a sleep: the program treats it as "sleep coming"), so that Windows cannot stop the program in the middle of a frame and leave the light test lit while the PC sleeps. What it costs: on battery, while locked, the display goes off after 30 s, so the away cycle ends after about 20 s. On the charger nothing changes. Measuring steps f to h on the laptop that runs on battery can lift this.
+**D3** = yes, widened on 2026-12-18 after the guided session showed this laptop sleeping with its display on the charger: the display timeout now counts on battery and on every PC with modern standby (`PowerPlan.ModernStandby`), and the away animations then end with the goodbye 10 s before it (`SleepComing.DisplayWhy`, the goodbye fits the 10 s). On a PC with modern standby the away animations do not play with the display off at all, and no goodbye plays when it goes off, because Windows may stop the program within 2 s. On this laptop, on the charger, the away animations then play for about 20 s after a lock (the locked display timeout is 30 s). The first version of D3 follows. Not measured; yes is the safe side. On battery the away cycle then also ends before the display timeout, without the goodbye (as before a sleep: the program treats it as "sleep coming"), so that Windows cannot stop the program in the middle of a frame and leave the light test lit while the PC sleeps. What it costs: on battery, while locked, the display goes off after 30 s, so the away cycle ends after about 20 s. On the charger nothing changes. Measuring steps f to h on the laptop that runs on battery can lift this.

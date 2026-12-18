@@ -289,6 +289,8 @@ namespace MxBacklight
         private bool wasPaused;
         private double nextStatsAt;
         private volatile bool sleepSoon;
+        private volatile bool displaySoon;
+        private volatile bool standbyAtDisplayOff;
         private readonly AwayRules away;
         private volatile Show show = Show.Normal;
         private string awayWhy = "";        // why the away animations started, for keyboards that join them
@@ -327,6 +329,35 @@ namespace MxBacklight
             {
                 if (sleepSoon == value) return;
                 sleepSoon = value;
+                wake.Set();
+            }
+        }
+
+        /// <summary>
+        /// The display goes off within SleepComing.MarginSeconds where that may stop the program (D3: on battery, or on a
+        /// PC with modern standby): the away animations end with the goodbye. Meant to be set every second.
+        /// </summary>
+        public bool DisplaySoon
+        {
+            get { return displaySoon; }
+            set
+            {
+                if (displaySoon == value) return;
+                displaySoon = value;
+                wake.Set();
+            }
+        }
+
+        /// <summary>
+        /// Windows sleeps when the display goes off (modern standby), on the charger too: the away animations do not play
+        /// with the display off, and no goodbye plays when it goes off.
+        /// </summary>
+        public bool StandbyAtDisplayOff
+        {
+            get { return standbyAtDisplayOff; }
+            set
+            {
+                standbyAtDisplayOff = value;
                 wake.Set();
             }
         }
@@ -1435,6 +1466,8 @@ namespace MxBacklight
             f.Paused = paused;
             f.Asleep = asleep;
             f.SleepSoon = sleepSoon;
+            f.DisplaySoon = displaySoon;
+            f.StandbyAtDisplayOff = standbyAtDisplayOff;
             long woke = Interlocked.Read(ref wokeAtMs);
             f.SecondsSinceWake = woke == long.MinValue ? -1 : Math.Max(0, (f.NowMs - woke) / 1000.0);
             away.Next(f);

@@ -177,6 +177,25 @@ try {
     Check 'rules, display off while the lock let the light go' (Step $x @{ DisplayOff = $true } 100) 'Normal'
     $x = New-Rules @{ PauseWhenDisplayOff = $false }
     Check 'rules, display off without its pause' (Step $x @{ DisplayOff = $true } 100) 'Normal'
+
+    # A PC that sleeps when its display goes off (modern standby, measured on 2026-12-18: Windows stopped the program
+    # within 2 s, on the charger too): no away animations with the display off, and no goodbye when it goes off.
+    $x = New-Rules @{}; $x.f.StandbyAtDisplayOff = $true; [void](Step $x @{ Locked = $true } 100)
+    Check 'rules, standby PC, display off ends away at once' (Step $x @{ DisplayOff = $true } 100) 'Dark (the display is off, and the PC sleeps with it)'
+    Check 'rules, standby PC, dark ends when the display comes on' (Step $x @{ DisplayOff = $false } 100) 'Normal (the display is on again)'
+    $x = New-Rules @{}; $x.f.StandbyAtDisplayOff = $true
+    Check 'rules, standby PC, no away at a lock with the display off' (Step $x @{ Locked = $true; DisplayOff = $true } 100) 'Normal'
+    $x = New-Rules @{}; $x.f.StandbyAtDisplayOff = $true
+    Check 'rules, standby PC, no goodbye when the display goes off' (Step $x @{ DisplayOff = $true } 100) 'Normal'
+    # The display goes off within 10 s (on battery, or on a standby PC): the away animations end with the goodbye.
+    $x = New-Rules @{}; [void](Step $x @{ Locked = $true } 100)
+    Check 'rules, display soon ends away with the goodbye' (Step $x @{ DisplaySoon = $true } 100) 'Dark+goodbye (the display goes off soon)'
+    $x = New-Rules @{ GoodbyeAnimation = $false }; [void](Step $x @{ Locked = $true } 100)
+    Check 'rules, display soon, goodbye switched off' (Step $x @{ DisplaySoon = $true } 100) 'Dark (the display goes off soon)'
+    $x = New-Rules @{}; $x.f.DisplaySoon = $true
+    Check 'rules, no away while the display goes off soon' (Step $x @{ Locked = $true } 100) 'Normal'
+    $x = New-Rules @{}
+    Check 'rules, display off with display soon' (Step $x @{ DisplayOff = $true; DisplaySoon = $true } 100) 'Normal'
     $x = New-Rules @{ AwayAfterMinutes = 5 }
     Check 'rules, idle start' (Step $x @{ IdleMs = 300000 } 100) 'Away (no input for 5 min)'
     Check 'rules, idle, input' (Step $x @{ IdleMs = 0; LastInputTick = 9000 } 100) 'Normal (input on this PC)'
@@ -247,7 +266,7 @@ try {
     # since before the program started), lid action, sleep timeout, display timeout on battery (-1: on the
     # charger), idle seconds. A lid closed for longer than a minute does not count: the laptop is docked.
     function Soon([double]$lidFor, [int]$lid, [int]$sleep, [int]$display, [double]$idle) {
-        $w = [MxBacklight.SleepComing]::Why($lidFor, $lid, $sleep, $display, $idle)
+        $w = [MxBacklight.SleepComing]::Why($lidFor, $lid, $sleep, $idle)
         if ($null -eq $w) { return 'no' }
         return $w
     }
@@ -260,9 +279,20 @@ try {
     Check 'sleep coming, past the sleep timeout' (Soon -1 1 180 -1 400) 'Windows sleeps in 0 s'
     Check 'sleep coming, sleep never' (Soon -1 1 0 -1 5000) 'no'
     Check 'sleep coming, sleep timeout unknown' (Soon -1 1 -1 -1 5000) 'no'
-    Check 'sleep coming, on battery, 10 s before the display goes off' (Soon -1 1 600 30 20) 'the display goes off in 10 s, on battery'
-    Check 'sleep coming, on battery, 11 s before the display goes off' (Soon -1 1 600 30 19) 'no'
-    Check 'sleep coming, on battery, display never off' (Soon -1 1 0 0 5000) 'no'
+    Check 'sleep coming, the display timeout is not a sleep' (Soon -1 1 600 30 25) 'no'
+
+    # Whether the display goes off within 10 s (D3): on battery, and on a PC that sleeps with its display.
+    # Display timeout (0 never, below 0 not known), idle seconds, on battery.
+    function DisplaySoon([int]$display, [double]$idle, [bool]$battery) {
+        $w = [MxBacklight.SleepComing]::DisplayWhy($display, $idle, $battery)
+        if ($null -eq $w) { return 'no' }
+        return $w
+    }
+    Check 'display soon, on battery, 10 s before the display goes off' (DisplaySoon 30 20 $true) 'the display goes off in 10 s, on battery'
+    Check 'display soon, on battery, 11 s before the display goes off' (DisplaySoon 30 19 $true) 'no'
+    Check 'display soon, display never off' (DisplaySoon 0 5000 $true) 'no'
+    Check 'display soon, display timeout not known' (DisplaySoon -1 5000 $false) 'no'
+    Check 'display soon, on the charger of a PC that sleeps with its display' (DisplaySoon 30 25 $false) 'the display goes off in 5 s, and the PC sleeps with it'
 
     # The power plan as the program reads it, against powercfg. powercfg's last two hex values are the AC and
     # the DC index, in any Windows language. /qh, because some power plans hide the lid action from /q.
@@ -276,6 +306,10 @@ try {
     Check 'power plan, lid on battery' ([string]$pp::LidAction($true)) ([string](Powercfg-Value 'SUB_BUTTONS' 'LIDACTION' $true))
     Check 'power plan, display when locked, on battery' ([string]$pp::DisplayTimeoutSeconds($true, $true)) ([string](Powercfg-Value 'SUB_VIDEO' 'VIDEOCONLOCK' $true))
     Check 'power plan, display, on the charger' ([string]$pp::DisplayTimeoutSeconds($false, $false)) ([string](Powercfg-Value 'SUB_VIDEO' 'VIDEOIDLE' $false))
+    Check 'power plan, display when locked, on the charger' ([string]$pp::DisplayTimeoutSeconds($false, $true)) ([string](Powercfg-Value 'SUB_VIDEO' 'VIDEOCONLOCK' $false))
+    # powercfg /a lists the sleep states this PC has before its first blank line; modern standby is S0 low power idle.
+    $states = ((powercfg /a | Out-String) -split '(\r?\n){2,}')[0]
+    Check 'power plan, modern standby' ([string]$pp::ModernStandby()) ([string]($states -match 'S0'))
 }
 catch {
     $script:Fails++

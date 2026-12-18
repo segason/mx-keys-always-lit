@@ -314,6 +314,8 @@ namespace MxBacklight
     {
         public double NowMs;
         public bool Locked, DisplayOff, Paused, Asleep, SleepSoon;
+        public bool DisplaySoon;            // the display goes off within SleepComing.MarginSeconds (D3: on battery, or on a standby PC)
+        public bool StandbyAtDisplayOff;    // Windows sleeps when the display goes off (modern standby), on the charger too
         public int LastInputTick;   // GetLastInputInfo; only ever compared for equality, so a wrapped tick does no harm
         public double IdleMs;
         public double SecondsSinceWake = -1;   // since the PC last woke up; below 0 when it did not since the engine started
@@ -386,6 +388,13 @@ namespace MxBacklight
                 else if (displayOnEdge) Become(Show.Normal, "the display is on again");
                 else if (f.LastInputTick != awayStartTick) Become(Show.Normal, "input on this PC");
                 else if (show == Show.Away && f.SleepSoon) Become(Show.Dark, "Windows is about to sleep");
+                // A PC that sleeps with its display stops the program within seconds: no time for a goodbye.
+                else if (show == Show.Away && f.DisplayOff && f.StandbyAtDisplayOff) Become(Show.Dark, "the display is off, and the PC sleeps with it");
+                else if (show == Show.Away && f.DisplaySoon)
+                {
+                    Become(Show.Dark, "the display goes off soon");
+                    goodbyeNow = settings.GoodbyeAnimation;
+                }
                 else if (show == Show.Away && f.NowMs - awayStartMs >= settings.AwayMaxMinutes * 60000.0)
                 {
                     Become(Show.Dark, "after " + settings.AwayMaxMinutes.ToString("0.##", CultureInfo.InvariantCulture) + " min");
@@ -396,7 +405,8 @@ namespace MxBacklight
 
             // Normal. The away animations start at an edge, never in the middle of a lock or a sleep.
             bool justWoke = f.SecondsSinceWake >= 0 && f.SecondsSinceWake < WakeQuietSeconds;
-            bool mayStart = !f.Paused && !f.Asleep && !f.SleepSoon && !justWoke
+            bool mayStart = !f.Paused && !f.Asleep && !f.SleepSoon && !justWoke && !f.DisplaySoon
+                && !(f.DisplayOff && f.StandbyAtDisplayOff)
                 && !string.Equals(settings.AwayAnimation, "none", StringComparison.OrdinalIgnoreCase);
             if (mayStart && lockEdge && settings.AwayWhenLocked)
             {
@@ -412,8 +422,10 @@ namespace MxBacklight
                 return;
             }
 
-            // The display goes off while somebody may still be there: the goodbye, then the usual pause.
-            if (displayOffEdge && settings.PauseWhenDisplayOff && settings.GoodbyeAnimation && !f.SleepSoon && LightAllowed(f))
+            // The display goes off while somebody may still be there: the goodbye, then the usual pause. Not on a PC that
+            // sleeps with its display: the program may be stopped in the middle of the goodbye.
+            if (displayOffEdge && settings.PauseWhenDisplayOff && settings.GoodbyeAnimation && !f.SleepSoon && !f.DisplaySoon
+                && !f.StandbyAtDisplayOff && LightAllowed(f))
             {
                 goodbyeNow = true;
                 why = "the display is off";
@@ -453,6 +465,8 @@ namespace MxBacklight
             c.Paused = f.Paused;
             c.Asleep = f.Asleep;
             c.SleepSoon = f.SleepSoon;
+            c.DisplaySoon = f.DisplaySoon;
+            c.StandbyAtDisplayOff = f.StandbyAtDisplayOff;
             c.LastInputTick = f.LastInputTick;
             c.IdleMs = f.IdleMs;
             c.SecondsSinceWake = f.SecondsSinceWake;
@@ -527,8 +541,9 @@ namespace MxBacklight
         }
     }
 
-    // D2 and D3: the away animations end shortly before Windows sleeps, and on battery before the display goes off,
-    // because Windows may stop the program then. Nothing plays into a sleep.
+    // D2 and D3: the away animations end shortly before Windows sleeps, and before the display goes off where that may
+    // stop the program: on battery, and on a PC with modern standby, which sleeps with its display on the charger too
+    // (measured on 2026-12-18: the program stopped within 2 s of the display going off). Nothing plays into a sleep.
     public static class SleepComing
     {
         /// <summary>How long before the sleep or the display timeout the away animations end.</summary>
@@ -538,28 +553,38 @@ namespace MxBacklight
         public const double LidWindowSeconds = 60;
 
         /// <summary>
-        /// Why Windows is about to sleep or switch the display off, or null when it is not.
+        /// Why Windows is about to sleep, or null when it is not.
         /// </summary>
         /// <param name="lidClosedFor">Seconds since the lid was closed; below 0 when it is open, or was closed before the
         /// program started.</param>
         /// <param name="lidAction">What closing the lid does on the power source in use: 0 nothing, above 0 sleep, hibernate
         /// or shut down; below 0 not known.</param>
         /// <param name="sleepSeconds">Windows' sleep timeout on the power source in use: 0 never, below 0 not known.</param>
-        /// <param name="displaySeconds">On battery, the display timeout that applies now (the locked one while locked);
-        /// below 0 on the charger, 0 never.</param>
         /// <param name="idleSeconds">Since the last input on this PC.</param>
-        public static string Why(double lidClosedFor, int lidAction, int sleepSeconds, int displaySeconds, double idleSeconds)
+        public static string Why(double lidClosedFor, int lidAction, int sleepSeconds, double idleSeconds)
         {
             if (lidClosedFor >= 0 && lidClosedFor < LidWindowSeconds && lidAction > 0) return "the lid is closed";
             if (sleepSeconds > 0 && idleSeconds >= sleepSeconds - MarginSeconds)
             {
                 return "Windows sleeps in " + Math.Max(0, (int)(sleepSeconds - idleSeconds)).ToString(CultureInfo.InvariantCulture) + " s";
             }
-            if (displaySeconds > 0 && idleSeconds >= displaySeconds - MarginSeconds)
-            {
-                return "the display goes off in " + Math.Max(0, (int)(displaySeconds - idleSeconds)).ToString(CultureInfo.InvariantCulture) + " s, on battery";
-            }
             return null;
+        }
+
+        /// <summary>
+        /// Why the display goes off within MarginSeconds, or null when it does not. Asked on battery, and on a PC with
+        /// modern standby; the away animations then end with the goodbye, which has time before the display goes.
+        /// </summary>
+        /// <param name="displaySeconds">The display timeout that applies now (the locked one while locked): 0 never,
+        /// below 0 not known or not asked.</param>
+        /// <param name="idleSeconds">Since the last input on this PC. Input on the lock screen does not count, so while
+        /// locked this runs ahead of Windows' own count, never behind it.</param>
+        /// <param name="onBattery">Whether the PC runs on battery, for the reason given.</param>
+        public static string DisplayWhy(int displaySeconds, double idleSeconds, bool onBattery)
+        {
+            if (displaySeconds <= 0 || idleSeconds < displaySeconds - MarginSeconds) return null;
+            return "the display goes off in " + Math.Max(0, (int)(displaySeconds - idleSeconds)).ToString(CultureInfo.InvariantCulture)
+                + " s, " + (onBattery ? "on battery" : "and the PC sleeps with it");
         }
     }
 }
