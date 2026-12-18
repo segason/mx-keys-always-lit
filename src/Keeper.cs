@@ -226,6 +226,7 @@ namespace MxBacklight
             public double PlayAskedAt;      // when the animation was started, for the time to its first frame
             public double FirstAnswerMs;    // how long its first frame took, from the start
             public int PlayFrames, PlaySkipped, PlayLate, PlayReads;   // since the first frame of this play
+            public double PlaySlowestReadMs, PlaySlowestFrameMs, PlayLatestMs;   // the same, for the log line
             public bool RadioAwake;         // the reads before the first frame have woken the radio
             public bool AfterAnimation;     // an animation ended, and the light was neither held nor handed back since
             public bool Lit;                // the last thing sent left light on: a hold, a refresh or a frame
@@ -1556,6 +1557,9 @@ namespace MxBacklight
             s.PlaySkipped = 0;
             s.PlayLate = 0;
             s.PlayReads = 0;
+            s.PlaySlowestReadMs = 0;
+            s.PlaySlowestFrameMs = 0;
+            s.PlayLatestMs = 0;
             s.RadioAwake = false;
             Log(Label(s) + ": animation " + name + " started (" + why + ")");
             PublishStatus();
@@ -1674,6 +1678,7 @@ namespace MxBacklight
             bool first = s.FirstFrame;
             int error;
             Mark(p, s, Open.Test);
+            double sentAt = HidppLink.NowMs;
             if (!t.LightTestShow(lights, first ? FirstFrameWaitMs : ReadWaitMs, out error))
             {
                 if (BacklightTarget.Refused(error))
@@ -1700,6 +1705,8 @@ namespace MxBacklight
                 s.PlayFrames++;
                 if (s.FrameStep >= 0 && step > s.FrameStep + 1) s.PlaySkipped += (int)(step - s.FrameStep - 1);
                 if (answeredAt - planned > LateMs) s.PlayLate++;
+                s.PlayLatestMs = Math.Max(s.PlayLatestMs, answeredAt - planned);
+                s.PlaySlowestFrameMs = Math.Max(s.PlaySlowestFrameMs, answeredAt - sentAt);
             }
             s.FirstFrame = false;
             s.FrameStep = step;
@@ -1791,8 +1798,10 @@ namespace MxBacklight
                     continue;
                 }
                 int error;
+                double readAt = HidppLink.NowMs;
                 bool answered = s.Target.LightTestPing(ReadWaitMs, out error);
                 s.PlayReads++;
+                if (!s.FirstFrame) s.PlaySlowestReadMs = Math.Max(s.PlaySlowestReadMs, HidppLink.NowMs - readAt);
                 // A read that fails at once (a receiver that has lost the keyboard) is not tried again in this slice.
                 if (!answered && error != HidppLink.ErrTimeout) reads = false;
             }
@@ -1820,8 +1829,9 @@ namespace MxBacklight
         {
             if (s.Playing == null || s.FirstFrame) return;
             Log(string.Format(CultureInfo.InvariantCulture,
-                "{0}: animation {1} played: {2} frames, {3} skipped, {4} more than 50 ms late, {5} reads to keep the radio awake, first frame answered after {6:F0} ms",
-                Label(s), s.PlayingName, s.PlayFrames, s.PlaySkipped, s.PlayLate, s.PlayReads, s.FirstAnswerMs));
+                "{0}: animation {1} played: {2} frames, {3} skipped, {4} more than 50 ms late, {5} reads to keep the radio awake, first frame answered after {6:F0} ms; latest frame {7:F0} ms after its time, slowest frame answer {8:F0} ms, slowest read {9:F0} ms",
+                Label(s), s.PlayingName, s.PlayFrames, s.PlaySkipped, s.PlayLate, s.PlayReads, s.FirstAnswerMs,
+                s.PlayLatestMs, s.PlaySlowestFrameMs, s.PlaySlowestReadMs));
         }
 
         // With steady light an animation works as a hold: the own backlight off, the Easy-Switch keys here.

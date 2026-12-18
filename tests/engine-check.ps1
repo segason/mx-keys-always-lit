@@ -3,10 +3,10 @@
 # test, and every way out has to give all of it back.
 # Loads the engine from bin\MxKeysAlwaysLit.exe (build it first), drives it against the keyboard and reads
 # the keyboard's state through a second, independent connection after every step. Needs nobody at the
-# keyboard. The light goes on and off a few times; steps 1 to 20 take about four minutes, and the
-# animation steps about five more.
+# keyboard. The light goes on and off a few times: about seven minutes, five of them for the
+# animation steps.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1              about 180 checks (count to be updated after the 1.3 run)
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1              about 480 checks (479 in the 1.3 run)
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -Stress 10   quick lock and unlock cycles
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -Noise 6     late answers on purpose
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -AnimationsOnly   the animation steps alone
@@ -259,6 +259,17 @@ function Expect-Held([string]$step) {
     Check "$step, own backlight enabled" (Read-Enabled) '0'
     Check "$step, Easy-Switch keys" (Read-Keys) $ALLIN
 }
+# A light of the light test left on before the check, by another computer or an earlier run, is noted and cleared:
+# the check is about the engine, not about the state the keyboard arrives in.
+function Clear-Before {
+    $state = Read-TestQuietly
+    if ($state -eq '00 00 00' -or $state -match '^error') { return }
+    Note "INFO  0: a light of the light test was left on before the check ($state), by another computer or an earlier run: cleared"
+    Set-Switch 1
+    [void](Req $script:iTest 2 ([byte[]]@(0, 0, 0)))
+    Set-Switch 0
+    Start-Sleep -Milliseconds 300
+}
 function Expect-Free([string]$step) {
     Check "$step, hidden switch" (Read-Switch) '0'
     Check "$step, light test state" (Read-TestQuietly) '00 00 00'
@@ -332,14 +343,18 @@ function Run-LightTestSteps {
     Check '0c hidden switch off again' (Read-Switch) '0'
 }
 
-# 'True' when four reads of the light test, 500 ms apart, saw at least two different states.
+# 'True' when six reads of the light test, 500 ms apart, saw at least two different states. Six, not four: a read can
+# wait 700 ms for an answer that the radio lost, and the pulse changes only every 1.25 s.
 function Frames-Change {
     $seen = @{}
-    for ($i = 0; $i -lt 4; $i++) {
+    $all = @()
+    for ($i = 0; $i -lt 6; $i++) {
         $v = Read-Test
+        $all += $v
         if ($v -notmatch '^error') { $seen[$v] = $true }
-        if ($i -lt 3) { Start-Sleep -Milliseconds 500 }
+        if ($i -lt 5) { Start-Sleep -Milliseconds 500 }
     }
+    Note ("      (frames read: " + ($all -join ' | ') + ")")
     return [string]($seen.Count -ge 2)
 }
 # Locks Windows for the engine and checks that the away animations start.
@@ -376,7 +391,7 @@ function Run-AnimationSteps {
     Check '23 display off keeps away' ([string](Count-Log $AWAYEND)) ([string]$n)
     Expect-Release '24 display on' 'paused' { $ka.DisplayOff = $false }
     Check '24 away ended for the display' ([string]((Last-Log $AWAYEND) -match 'the display is on again')) 'True'
-    Check-Played '24 away' 'away' 0.1
+    Check-Played '24 away' 'away' 0.1 -NoTiming
     Expect-Hold '25 unlock' { $ka.Locked = $false }
     $n = Count-Log 'animation goodbye started \(the display is off\)'
     Expect-Release '26 display off at the PC' 'paused' { $ka.DisplayOff = $true }
@@ -398,7 +413,17 @@ function Run-AnimationSteps {
     Start-Sleep -Milliseconds 300
     Expect-Free '27'
     $ka.DisplayOff = $false
+    $wokeAt = [Diagnostics.Stopwatch]::StartNew()
     Expect-Hold '27b wake up' { $ka.WakeUp() }
+
+    # No away animations start in the first 30 s after a wake: Windows may report the lock it took at the sleep
+    # only then (AwayRules.WakeQuietSeconds). The lock lets the light go as without animations.
+    $n = Count-Log $AWAY
+    Expect-Release '27c lock right after the wake' 'paused' { $ka.Locked = $true }
+    Check '27c no away animations' ([string](Count-Log $AWAY)) ([string]$n)
+    Expect-Hold '27c unlock' { $ka.Locked = $false }
+    $left = 31000 - $wokeAt.ElapsedMilliseconds
+    if ($left -gt 0) { Start-Sleep -Milliseconds $left }
 
     # Input on this PC ends the away animations.
     Lock-Away '28'
@@ -425,6 +450,7 @@ function Run-AnimationSteps {
     Check '30 time up, goodbye' ([string]((Wait-Log 'animation goodbye started \(after 0\.2 min\)' $g 20000) -ge 0)) 'True'
     Check '30 away animations over, logged' ([string]((Count-Log 'away animations: over') -gt $o)) 'True'
     Check '30 handed back' ([string]((Wait-Log $END $n 9000) -ge 0)) 'True'
+    Check-Played '30 away' 'away' 0.1
     Start-Sleep -Milliseconds 300
     Expect-Free '30'
     Poke
@@ -489,6 +515,7 @@ function Run-AnimationSteps {
     Start-Sleep -Seconds 25
     Expect-Release '35 input' 'paused' { Poke }
     Check '35 colors played' ([string]((Count-Log 'animation away now colors') -gt $n)) 'True'
+    Check-Played '35 cycle' 'away' 0.1
     Expect-Hold '35b unlock' { $ka.Locked = $false }
     $sa.AwayAnimation = 'pulse'
 
@@ -520,21 +547,22 @@ function Run-AnimationSteps {
     Start-Sleep -Milliseconds 300
     Expect-Free '37'
 
-    # A keyboard found with a light of the light test left on, as a visit to another computer leaves it,
-    # arrives (D1, rule 1): the arrival plays before the hold.
+    # A keyboard already connected when the engine starts did not connect (ConnectRule.IsConnect): nothing plays,
+    # also with a light of the light test left on, as a visit to another computer leaves it. The hold takes that
+    # light over. The arrival after a real connect (D1, rule 1) needs a person: the guided session looks at it.
     Leave-LightTest
     $s6 = New-Settings; $s6.Animations = $true; $s6.WelcomeGraceSeconds = 0
     $k6 = New-Object MxBacklight.Keeper($s6, [EngineLog]::Sink()); $script:kw = $k6
     $n = Count-Log $ARRIVAL
-    $m = Count-Log $ARRIVALEND
-    Expect-Hold '38 arrival at the start' { $k6.Start() }
-    Check '38 arrival played' ([string]((Count-Log $ARRIVAL) -gt $n)) 'True'
-    Check '38 arrival ended' ([string]((Count-Log $ARRIVALEND) -gt $m)) 'True'
+    $m = Count-Log 'animation hello started'
+    Expect-Hold '38 leftover at the start' { $k6.Start() }
+    Start-Sleep -Seconds 3
+    Check '38 nothing played at the start' ("$(Count-Log $ARRIVAL) $(Count-Log 'animation hello started')") ("$n $m")
     $k6.Stop(); $script:kw = $null
     Start-Sleep -Milliseconds 300
     Expect-Free '38b'
 
-    # The arrival waits for the display.
+    # Started with the display off: nothing plays when it comes on either.
     Leave-LightTest
     $s7 = New-Settings; $s7.Animations = $true; $s7.WelcomeGraceSeconds = 0
     $k7 = New-Object MxBacklight.Keeper($s7, [EngineLog]::Sink()); $script:kw = $k7
@@ -544,7 +572,8 @@ function Run-AnimationSteps {
     Start-Sleep -Seconds 4
     Check '39 no arrival while the display is off' ([string](Count-Log $ARRIVAL)) ([string]$n)
     Expect-Hold '39 display on' { $k7.DisplayOff = $false }
-    Check '39 arrival after the display came on' ([string]((Count-Log $ARRIVAL) -gt $n)) 'True'
+    Start-Sleep -Seconds 3
+    Check '39 nothing after the display came on' ([string](Count-Log $ARRIVAL)) ([string]$n)
     $k7.Stop(); $script:kw = $null
     Start-Sleep -Milliseconds 300
     Expect-Free '39b'
@@ -616,7 +645,10 @@ function Run-AnimationSteps {
 # The timing of a play, from the engine's line "animation <name> played: <f> frames, <s> skipped, <l> more than
 # 50 ms late, <r> reads to keep the radio awake". The radio must have been kept awake, and at most this share of
 # the frames may be late.
-function Check-Played([string]$step, [string]$name, [double]$lateShare) {
+# Frames on time is checked only for plays during which this script does not read the keyboard (-NoTiming
+# otherwise): its reads go over the same radio, and a keep-awake read of the engine can then wait 700 ms for an
+# answer that was lost, which makes the next frame late. Without such reads no read took more than 68 ms.
+function Check-Played([string]$step, [string]$name, [double]$lateShare, [switch]$NoTiming) {
     $line = Last-Log "animation $name played: "
     $m = [regex]::Match([string]$line, 'played: (\d+) frames, (\d+) skipped, (\d+) more than 50 ms late, (\d+) reads')
     Check "$step, timing logged" ([string]$m.Success) 'True'
@@ -624,8 +656,14 @@ function Check-Played([string]$step, [string]$name, [double]$lateShare) {
     $frames = [int]$m.Groups[1].Value
     $late = [int]$m.Groups[3].Value
     $reads = [int]$m.Groups[4].Value
-    Note "      (${name}: $frames frames, $($m.Groups[2].Value) skipped, $late late, $reads reads)"
+    $d = [regex]::Match([string]$line, 'latest frame (-?\d+) ms after its time, slowest frame answer (\d+) ms, slowest read (\d+) ms')
+    $more = if ($d.Success) { ", latest $($d.Groups[1].Value) ms, slowest answer $($d.Groups[2].Value) ms, slowest read $($d.Groups[3].Value) ms" } else { '' }
+    Note "      (${name}: $frames frames, $($m.Groups[2].Value) skipped, $late late, $reads reads$more)"
     Check "$step, radio kept awake" ([string]($reads -gt 0)) 'True'
+    if ($NoTiming) { Note "      (${step}: frames on time not checked, this script read the keyboard during the play)"; return }
+    # The radio dozing makes frames 350 ms to 1.4 s late; a few tens of ms are the radio's own rhythm.
+    $latest = if ($d.Success) { [int]$d.Groups[1].Value } else { 0 }
+    Check "$step, no frame 250 ms late" ([string]($latest -lt 250)) 'True'
     Check "$step, frames on time" ([string]($late -le [Math]::Max(1, [Math]::Floor($frames * $lateShare)))) 'True'
 }
 
@@ -779,7 +817,7 @@ $script:kw = $null
 if ($AnimationsOnly) {
     try {
         Find-Features
-        Expect-Free '0 before'
+        Clear-Before; Expect-Free '0 before'
         Run-LightTestSteps
         Run-AnimationSteps
     }
@@ -806,7 +844,7 @@ $k4 = $null
 $k5 = $null
 try {
     Find-Features
-    Expect-Free '0 before'
+    Clear-Before; Expect-Free '0 before'
     Run-LightTestSteps
 
     $s = New-Settings
