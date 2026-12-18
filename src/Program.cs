@@ -63,7 +63,7 @@ namespace MxBacklight
     }
 
     /// <summary>Reads the settings file, and writes one with the defaults the first time.</summary>
-    internal static class SettingsFile
+    public static class SettingsFile
     {
         private const string Template = @"# MX Keys Always Lit - settings
 # Lines that start with # are comments. A change takes effect the next time the program
@@ -138,6 +138,49 @@ PauseWhenLocked = yes
 # goes to sleep.
 PauseWhenDisplayOff = yes
 
+# Animations: the keyboard's lights play in patterns while you are away, when the keyboard is
+# switched on or arrives from another computer, and before the light goes out. The price:
+#   - they use the keyboard's factory light test, a command that Logitech does not document,
+#     also when SteadyLight is no. It is not stored in the keyboard: switching the keyboard off
+#     and on ends it.
+#   - on battery they empty the keyboard sooner
+#   - they flash: the whole backlight switches on and off, at most twice a second
+#   - while the away animations play, the Easy-Switch keys (1, 2, 3) come to this program, as
+#     described at HandleEasySwitchKeys, and pairing a new device needs a pause first
+# A keyboard plays them only on a power source it is kept lit on (KeepLitOnCable,
+# KeepLitOnBattery), and not while its battery is at 10 % or below. This program never keeps
+# the PC awake for them.
+# The menu of the icon near the clock has a switch for this setting.
+Animations = no
+
+# What plays while you are away: cycle, pulse, heartbeat, wave, colors or none.
+# cycle = pulse, heartbeat, wave and colors, one after the other.
+AwayAnimation = cycle
+
+# Seconds each animation plays in the cycle, from 5 to 600.
+AwayCycleSeconds = 30
+
+# yes = the away animations start when Windows locks, and end at the unlock.
+AwayWhenLocked = yes
+
+# The away animations also start after this many minutes without any mouse or keyboard input
+# on this PC, from 1 to 1440, and end at the next input. 0 = never.
+AwayAfterMinutes = 0
+
+# The away animations end after this many minutes, from 1 to 240, with the goodbye. They also
+# end, with the goodbye, shortly before this PC goes to sleep.
+AwayMaxMinutes = 15
+
+# A sweep from left to right when the keyboard is switched on.
+HelloAnimation = yes
+
+# The Easy-Switch light of this computer blinks twice when the keyboard arrives from another
+# computer.
+ArrivalAnimation = yes
+
+# Orange and a sweep from right to left before the light goes out.
+GoodbyeAnimation = yes
+
 # yes = write every single refresh to the log file, and add ""Note a flicker in the log"" to
 # the menu. Only useful for troubleshooting.
 Verbose = no
@@ -211,6 +254,34 @@ Verbose = no
                             break;
                         case "verbose":
                             settings.Verbose = IsYes(value);
+                            break;
+                        case "animations":
+                            settings.Animations = IsYes(value);
+                            break;
+                        case "awayanimation":
+                            string away = value.ToLowerInvariant();
+                            if (away == "cycle" || away == "none" || AnimationLibrary.Find(away) != null) settings.AwayAnimation = away; else understood = false;
+                            break;
+                        case "awaycycleseconds":
+                            if (isNumber) settings.AwayCycleSeconds = Clamp(number, 5, 600); else understood = false;
+                            break;
+                        case "awaywhenlocked":
+                            settings.AwayWhenLocked = IsYes(value);
+                            break;
+                        case "awayafterminutes":
+                            if (isNumber) settings.AwayAfterMinutes = (int)Clamp(number, 0, 1440); else understood = false;
+                            break;
+                        case "awaymaxminutes":
+                            if (isNumber) settings.AwayMaxMinutes = Clamp(number, 1, 240); else understood = false;
+                            break;
+                        case "helloanimation":
+                            settings.HelloAnimation = IsYes(value);
+                            break;
+                        case "arrivalanimation":
+                            settings.ArrivalAnimation = IsYes(value);
+                            break;
+                        case "goodbyeanimation":
+                            settings.GoodbyeAnimation = IsYes(value);
                             break;
                         default:
                             understood = false;

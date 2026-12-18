@@ -61,13 +61,53 @@ namespace MxBacklight
         /// <summary>Write every refresh to the log.</summary>
         public bool Verbose = false;
 
+        /// <summary>
+        /// Play the keyboard's lights in patterns: while the owner is away, when a keyboard is switched on or
+        /// arrives from another computer, and before the light goes out. Uses the factory light test, also
+        /// when SteadyLight is off.
+        /// </summary>
+        public volatile bool Animations = false;
+
+        /// <summary>What plays while the owner is away: cycle, pulse, heartbeat, wave, colors or none.</summary>
+        public string AwayAnimation = "cycle";
+
+        /// <summary>Seconds each animation plays in the away cycle.</summary>
+        public double AwayCycleSeconds = 30;
+
+        /// <summary>Start the away animations when Windows locks.</summary>
+        public bool AwayWhenLocked = true;
+
+        /// <summary>Start the away animations after this many minutes without input on this PC. 0 = never.</summary>
+        public int AwayAfterMinutes = 0;
+
+        /// <summary>End the away animations after this many minutes, with the goodbye.</summary>
+        public double AwayMaxMinutes = 15;
+
+        /// <summary>The sweep when a keyboard is switched on.</summary>
+        public bool HelloAnimation = true;
+
+        /// <summary>The Easy-Switch light blinking when a keyboard arrives from another computer.</summary>
+        public bool ArrivalAnimation = true;
+
+        /// <summary>The goodbye before the light goes out.</summary>
+        public bool GoodbyeAnimation = true;
+
+        /// <summary>Not in the settings file: no hello or arrival for keyboards found this soon after the engine starts.</summary>
+        public double WelcomeGraceSeconds = 10;
+
+        /// <summary>Not in the settings file: steady light and animations stop at this battery level, see BatteryLow.</summary>
+        public int LowBatteryPercent = 10;
+
         public override string ToString()
         {
             return string.Format(CultureInfo.InvariantCulture,
-                "on cable {0} every {1} s, on battery {2} every {3} s, steady light {4} repeated every {5} s, Easy-Switch keys handled {6}, mode {7}, gap {8} ms, effect {9}, idle pause {10} min, pause when locked {11}, pause when the display is off {12}",
+                "on cable {0} every {1} s, on battery {2} every {3} s, steady light {4} repeated every {5} s, Easy-Switch keys handled {6}, mode {7}, gap {8} ms, effect {9}, idle pause {10} min, pause when locked {11}, pause when the display is off {12}" +
+                ", animations {13}, away {14} ({15} s each, at lock {16}, after {17} min, at most {18} min), hello {19}, arrival {20}, goodbye {21}",
                 KeepLitOnCable ? "yes" : "no", PoweredIntervalSeconds, KeepLitOnBattery ? "yes" : "no", BatteryIntervalSeconds,
                 SteadyLight ? "yes" : "no", SteadyRepeatSeconds, HandleEasySwitchKeys ? "yes" : "no", Mode, GapMs, Effect, IdlePauseMinutes,
-                PauseWhenLocked ? "yes" : "no", PauseWhenDisplayOff ? "yes" : "no");
+                PauseWhenLocked ? "yes" : "no", PauseWhenDisplayOff ? "yes" : "no",
+                Animations ? "yes" : "no", AwayAnimation, AwayCycleSeconds, AwayWhenLocked ? "yes" : "no", AwayAfterMinutes, AwayMaxMinutes,
+                HelloAnimation ? "yes" : "no", ArrivalAnimation ? "yes" : "no", GoodbyeAnimation ? "yes" : "no");
         }
     }
 
@@ -104,7 +144,6 @@ namespace MxBacklight
         private const int OffWaitMs = 700;                  // careful refresh: longest wait for the OFF confirmation
         private const double WakeLeadMs = 600;              // on battery, start this long before a refresh is due
         private const double PowerCheckRoomMs = 3000;       // a power check must not make the next refresh late
-        private const int LowBatteryPercent = 10;           // steady light stops here, see BatteryLow
         private const double OwnCheckEveryMs = 10000;       // during a hold: is the own backlight still off, are the keys still here
         private const double HandsOffMs = 10000;            // after an Easy-Switch press: the keyboard is on its way out
         private const int ChangesLogged = 3;                // "another program changed it back" is logged this often per keyboard
@@ -798,7 +837,7 @@ namespace MxBacklight
         private bool BatteryLow(Slot s)
         {
             return settings.SteadyLight && s.SteadyCapable && !OnCable(s)
-                && s.BatteryPercent > 0 && s.BatteryPercent <= LowBatteryPercent;
+                && s.BatteryPercent > 0 && s.BatteryPercent <= settings.LowBatteryPercent;
         }
 
         private double IntervalMs(Slot s)

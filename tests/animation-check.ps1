@@ -80,6 +80,28 @@ try {
     Check 'guard, a frame without backlight never waits' ([string]$g.EarliestSend($off, 1200)) '1200'
     $g.Sent($on, 1400)
     Check 'guard, staying on never waits' ([string]$g.EarliestSend($on, 1450)) '1450'
+
+    # ---- the settings file
+    $ini = Join-Path $binDir 'animation-check.ini'
+    $script:said = New-Object System.Collections.Generic.List[string]
+    $sink = [Action[string]]{ param($m) $script:said.Add($m) }
+    $created = $false
+    Set-Content -LiteralPath $ini -Encoding UTF8 -Value @('Animations = yes', 'AwayAnimation = Wave', 'AwayCycleSeconds = 2', 'AwayWhenLocked = no', 'AwayAfterMinutes = 7', 'AwayMaxMinutes = 500', 'HelloAnimation = no', 'ArrivalAnimation = no', 'GoodbyeAnimation = no', 'AwayAnimation2 = x')
+    $s = [MxBacklight.SettingsFile]::Load($ini, $sink, [ref]$created)
+    Check 'settings, read and clamped' ("$($s.Animations) $($s.AwayAnimation) $($s.AwayCycleSeconds) $($s.AwayWhenLocked) $($s.AwayAfterMinutes) $($s.AwayMaxMinutes) $($s.HelloAnimation) $($s.ArrivalAnimation) $($s.GoodbyeAnimation)") 'True wave 5 False 7 240 False False False'
+    Check 'settings, an unknown key is reported' ([string]($script:said.Count -eq 1 -and $script:said[0] -match 'AwayAnimation2')) 'True'
+    $script:said.Clear()
+    Set-Content -LiteralPath $ini -Encoding UTF8 -Value 'AwayAnimation = rainbow'
+    $s = [MxBacklight.SettingsFile]::Load($ini, $sink, [ref]$created)
+    Check 'settings, an unknown animation keeps the default' ("$($s.AwayAnimation) $($script:said.Count)") 'cycle 1'
+    Remove-Item -LiteralPath $ini
+    $s = [MxBacklight.SettingsFile]::Load($ini, $sink, [ref]$created)
+    $text = Get-Content -LiteralPath $ini -Raw
+    foreach ($line in 'Animations = no', 'AwayAnimation = cycle', 'AwayCycleSeconds = 30', 'AwayWhenLocked = yes', 'AwayAfterMinutes = 0', 'AwayMaxMinutes = 15', 'HelloAnimation = yes', 'ArrivalAnimation = yes', 'GoodbyeAnimation = yes') {
+        Check "settings, a new file has '$line'" ([string]($text -match [regex]::Escape($line))) 'True'
+    }
+    Check 'settings, defaults' ("$($s.Animations) $($s.AwayMaxMinutes) $($s.WelcomeGraceSeconds) $($s.LowBatteryPercent)") 'False 15 10 10'
+    Remove-Item -LiteralPath $ini
 }
 catch {
     $script:Fails++
