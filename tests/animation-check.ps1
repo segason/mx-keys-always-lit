@@ -179,6 +179,31 @@ try {
     $x = New-Rules @{ AwayAfterMinutes = 1 }
     [void](Step $x @{ LastInputTick = -2000000000 } 100)
     Check 'rules, wrapped ticks, idle start' (Step $x @{ IdleMs = 60000 } 100) 'Away (no input for 1 min)'
+
+    # D1: what plays when a keyboard is found. The first rule that fits decides. Seconds below 0: not known.
+    function Welcome-Of([bool]$handed, [bool]$left, [double]$sinceWake, [double]$toOther) {
+        $why = ''
+        $w = [MxBacklight.ConnectRule]::Decide($handed, $left, $sinceWake, $toOther, [ref]$why)
+        return "$w ($why)"
+    }
+    $ARRIVED = 'Arrival (it was sent to another computer with an Easy-Switch key)'
+    $LEFTON = 'Arrival (a light of the light test was left on)'
+    $WOKE = 'None (the PC woke up less than 30 s ago)'
+    $FLOW = 'Arrival (another device connected with it, as Logi Flow does)'
+    $HELLO = 'Hello (no sign that it comes from another computer)'
+    Check 'connect, handed away' (Welcome-Of $true $false -1 -1) $ARRIVED
+    Check 'connect, light left on' (Welcome-Of $false $true -1 -1) $LEFTON
+    Check 'connect, handed away and light left on' (Welcome-Of $true $true -1 -1) $ARRIVED
+    Check 'connect, light left on, right after a wake' (Welcome-Of $false $true 5 0.3) $LEFTON
+    Check 'connect, right after a wake, with the mouse' (Welcome-Of $false $false 5 0.3) $WOKE
+    Check 'connect, at the wake' (Welcome-Of $false $false 0 -1) $WOKE
+    Check 'connect, 30 s after a wake' (Welcome-Of $false $false 30 -1) $HELLO
+    Check 'connect, the mouse 0.45 s before' (Welcome-Of $false $false -1 0.45) $FLOW
+    Check 'connect, the mouse at the same moment' (Welcome-Of $false $false 600 0) $FLOW
+    Check 'connect, the mouse 1.9 s apart' (Welcome-Of $false $false -1 1.9) $FLOW
+    Check 'connect, the mouse 2 s apart' (Welcome-Of $false $false -1 2) $HELLO
+    Check 'connect, alone' (Welcome-Of $false $false -1 -1) $HELLO
+    Check 'connect, alone, long after a wake' (Welcome-Of $false $false 3600 -1) $HELLO
 }
 catch {
     $script:Fails++

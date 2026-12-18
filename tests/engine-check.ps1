@@ -245,6 +245,9 @@ $ALLOUT = 'D1- D2- D3-'
 $AWAY = 'animation away started'
 $AWAYEND = 'animation away ended'
 $GOODBYE = 'animation goodbye started'
+$ARRIVAL = 'animation arrival started \(arrived\)'
+$ARRIVALEND = 'animation arrival ended'
+$LEFTTEST = 'a light of the light test was left on, by another computer or an earlier run'
 
 function Expect-Held([string]$step) {
     Check "$step, hidden switch" (Read-Switch) '1'
@@ -510,6 +513,86 @@ function Run-AnimationSteps {
     Check '37 stop, reason logged' ([string]((Last-Log $END) -match '\(leaving\)')) 'True'
     Start-Sleep -Milliseconds 300
     Expect-Free '37'
+
+    # A keyboard found with a light of the light test left on, as a visit to another computer leaves it,
+    # arrives (D1, rule 1): the arrival plays before the hold.
+    Leave-LightTest
+    $s6 = New-Settings; $s6.Animations = $true; $s6.WelcomeGraceSeconds = 0
+    $k6 = New-Object MxBacklight.Keeper($s6, [EngineLog]::Sink()); $script:kw = $k6
+    $n = Count-Log $ARRIVAL
+    $m = Count-Log $ARRIVALEND
+    Expect-Hold '38 arrival at the start' { $k6.Start() }
+    Check '38 arrival played' ([string]((Count-Log $ARRIVAL) -gt $n)) 'True'
+    Check '38 arrival ended' ([string]((Count-Log $ARRIVALEND) -gt $m)) 'True'
+    $k6.Stop(); $script:kw = $null
+    Start-Sleep -Milliseconds 300
+    Expect-Free '38b'
+
+    # The arrival waits for the display.
+    Leave-LightTest
+    $s7 = New-Settings; $s7.Animations = $true; $s7.WelcomeGraceSeconds = 0
+    $k7 = New-Object MxBacklight.Keeper($s7, [EngineLog]::Sink()); $script:kw = $k7
+    $n = Count-Log $ARRIVAL
+    $k7.DisplayOff = $true
+    $k7.Start()
+    Start-Sleep -Seconds 4
+    Check '39 no arrival while the display is off' ([string](Count-Log $ARRIVAL)) ([string]$n)
+    Expect-Hold '39 display on' { $k7.DisplayOff = $false }
+    Check '39 arrival after the display came on' ([string]((Count-Log $ARRIVAL) -gt $n)) 'True'
+    $k7.Stop(); $script:kw = $null
+    Start-Sleep -Milliseconds 300
+    Expect-Free '39b'
+
+    # A leftover with animations on and steady light off, paused: it is switched off.
+    Leave-LightTest
+    $s8 = New-Settings; $s8.Animations = $true; $s8.SteadyLight = $false
+    $k8 = New-Object MxBacklight.Keeper($s8, [EngineLog]::Sink()); $script:kw = $k8
+    $k8.Paused = $true
+    $l = Count-Log $LEFTTEST
+    $n = Count-Log $END
+    $k8.Start()
+    Check '40 leftover ended' ([string]((Wait-Log $END $n 9000) -ge 0)) 'True'
+    Check '40 leftover line logged' ([string]((Count-Log $LEFTTEST) -gt $l)) 'True'
+    Check '40 reason (paused)' ([string]((Last-Log $END) -match '\(paused\)')) 'True'
+    Start-Sleep -Milliseconds 300
+    Expect-Free '40'
+    $k8.Stop(); $script:kw = $null
+
+    # The same with steady light instead of animations.
+    Leave-LightTest
+    $s8b = New-Settings; $s8b.Animations = $false
+    $k8b = New-Object MxBacklight.Keeper($s8b, [EngineLog]::Sink()); $script:kw = $k8b
+    $k8b.Paused = $true
+    $l = Count-Log $LEFTTEST
+    $n = Count-Log $END
+    $k8b.Start()
+    Check '40b leftover ended' ([string]((Wait-Log $END $n 9000) -ge 0)) 'True'
+    Check '40b leftover line logged' ([string]((Count-Log $LEFTTEST) -gt $l)) 'True'
+    Check '40b reason (paused)' ([string]((Last-Log $END) -match '\(paused\)')) 'True'
+    Start-Sleep -Milliseconds 300
+    Expect-Free '40b'
+    $k8b.Stop(); $script:kw = $null
+
+    # Animations and steady light off: the light test is not this program's business, and is left alone.
+    Leave-LightTest
+    $s9 = New-Settings; $s9.Animations = $false; $s9.SteadyLight = $false
+    $k9 = New-Object MxBacklight.Keeper($s9, [EngineLog]::Sink()); $script:kw = $k9
+    $k9.Start()
+    Start-Sleep -Seconds 5
+    Check '41 left alone' (Read-TestQuietly) '01 00 04'
+    $k9.Stop(); $script:kw = $null
+    Set-Switch 1
+    [void](Req $script:iTest 2 ([byte[]]@(0, 0, 0)))
+    Set-Switch 0
+    Start-Sleep -Milliseconds 500
+    Expect-Free '41 end'
+}
+
+# A light of the light test left on with the hidden switch off, as a visit to another computer leaves it.
+function Leave-LightTest {
+    Set-Switch 1
+    [void](Req $script:iTest 2 ([byte[]](0x01, 0, 0x04)))
+    Set-Switch 0
 }
 
 function Find-Features {
@@ -651,6 +734,7 @@ if ($Stress -gt 0) {
 }
 
 $script:ka = $null
+$script:kw = $null
 if ($AnimationsOnly) {
     try {
         Find-Features
@@ -663,7 +747,7 @@ if ($AnimationsOnly) {
         Note ("ERROR " + $_.Exception.Message + " at line " + $_.InvocationInfo.ScriptLineNumber)
     }
     finally {
-        if ($null -ne $script:ka) { try { $script:ka.Stop() } catch { } }
+        foreach ($e in @($script:ka, $script:kw)) { if ($null -ne $e) { try { $e.Stop() } catch { } } }
         if ($null -ne $script:T) {
             try { Clean-Up } catch { Note ("cleanup failed: " + $_.Exception.Message) }
             try { $script:T.Link.Dispose() } catch { }
@@ -872,7 +956,7 @@ catch {
     Note ("ERROR " + $_.Exception.Message + " at line " + $_.InvocationInfo.ScriptLineNumber)
 }
 finally {
-    foreach ($e in @($k, $k2, $k3, $k4, $k5, $script:ka)) { if ($null -ne $e) { try { $e.Stop() } catch { } } }
+    foreach ($e in @($k, $k2, $k3, $k4, $k5, $script:ka, $script:kw)) { if ($null -ne $e) { try { $e.Stop() } catch { } } }
     if ($null -ne $script:T) {
         # Whatever happened above, leave the keyboard as it was found.
         try { Clean-Up } catch { Note ("cleanup failed: " + $_.Exception.Message) }

@@ -222,6 +222,15 @@ namespace MxBacklight
             public FlashGuard Guard = new FlashGuard();
             public bool AfterAnimation;     // an animation ended, and the light was neither held nor handed back since
             public bool Lit;                // the last thing sent left light on: a hold, a refresh or a frame
+
+            public bool WelcomePending;     // just found: what plays is not decided yet (D1), so nothing is held or refreshed
+            public double WelcomeDecideAt;  // when to decide at the latest, once the scan has had its chance to list the mouse
+            public Welcome Welcome;         // decided, and waits to play: hello or arrival
+            public double ConnectedAt;      // when it was found; a welcome that cannot play within WelcomeWithinMs is dropped
+            public double WelcomeRetryAt;   // when to look again whether the welcome can play
+            public bool WelcomeHandedAway;  // D1 facts, taken when it was found
+            public bool WelcomeLeftover;
+            public bool Leftover;           // a light of the light test was left on when it was found, not taken over or ended since
         }
 
         // One HID++ interface: a receiver, or one Bluetooth device.
@@ -230,6 +239,7 @@ namespace MxBacklight
             public string Interface;
             public HidppLink Link;
             public List<Slot> Slots = new List<Slot>();
+            public bool Found;              // a keyboard was found on it: over Bluetooth, the next find is not a new connect
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -278,6 +288,19 @@ namespace MxBacklight
         private int lastInputTick;
         private static readonly byte[] NoLights = new byte[3];
         private static readonly byte[] BacklightOnly = new byte[] { Lights.Backlight, 0, 0 };
+
+        // For D1 (what plays when a keyboard is found).
+        private const double WelcomeWithinMs = 120000;     // a welcome that cannot play by then is dropped
+        private const double ReceiverQuietMs = 5000;       // through a receiver, a find after this long offline is a connect
+        private const double ListingsKeptMs = 30000;
+        private readonly Dictionary<string, double> listedAt = new Dictionary<string, double>();   // while listed: when first listed
+        private readonly List<KeyValuePair<string, double>> listings = new List<KeyValuePair<string, double>>();  // first listings, latest 30 s
+        private readonly HashSet<string> handedAway = new HashSet<string>();   // by Key: sent away with an Easy-Switch key, until found again
+        private bool scannedOnce;
+        private double lastScanAt = double.NegativeInfinity;
+        private volatile bool scanSoon;
+        private long wokeAtMs = long.MinValue;              // when the PC last woke up (HidppLink.NowMs), read and written with Interlocked
+        private double startedAt;
 
         public Keeper(KeeperSettings settings, Action<string> log)
         {
@@ -387,6 +410,7 @@ namespace MxBacklight
         public void WakeUp()
         {
             asleep = false;
+            Interlocked.Exchange(ref wokeAtMs, (long)HidppLink.NowMs);
             RescanSoon();
         }
 
@@ -444,6 +468,7 @@ namespace MxBacklight
         private void Run()
         {
             Log("engine started: " + settings);
+            startedAt = HidppLink.NowMs;
             double nextScan = 0;
             nextStatsAt = HidppLink.NowMs + StatsEveryMs;
             try
@@ -453,10 +478,11 @@ namespace MxBacklight
                     try
                     {
                         double now = HidppLink.NowMs;
-                        if (rescan || now >= nextScan)
+                        if (rescan || scanSoon || now >= nextScan)
                         {
                             bool forced = rescan;
                             rescan = false;
+                            scanSoon = false;
                             Scan(forced);
                             nextScan = HidppLink.NowMs + ScanEveryMs;
                         }
@@ -483,6 +509,7 @@ namespace MxBacklight
                         {
                             // The sleep was called off, or its wake-up call got lost: somebody is using the PC.
                             asleep = false;
+                            Interlocked.Exchange(ref wokeAtMs, (long)HidppLink.NowMs);
                             Log("the PC is in use again");
                         }
                         UpdateShow();
@@ -559,6 +586,17 @@ namespace MxBacklight
         {
             double now = HidppLink.NowMs;
             if (s.Playing != null && !settings.Animations) EndAnimation(p, s, "animations switched off");
+            if (!settings.Animations)
+            {
+                s.WelcomePending = false;
+                s.Welcome = Welcome.None;
+            }
+
+            // Just found: D1 decides what plays, and the welcome comes before anything else, also through a lock
+            // or idle pause. The light follows the pause after it.
+            if (s.WelcomePending) DecideWelcome(p, s, now);
+            if (!s.WelcomePending && s.Welcome != Welcome.None && s.Playing == null) TryWelcome(p, s);
+            if (s.Target == null || p.Link.Broken) return;
 
             // A short animation plays to its end, also through the pause it comes before.
             if (PlaysShort(s))
@@ -567,7 +605,7 @@ namespace MxBacklight
                 if (s.Target == null || p.Link.Broken || s.Playing != null) return;
             }
 
-            if (show == Show.Away && settings.Animations)
+            if (show == Show.Away && settings.Animations && !s.WelcomePending)
             {
                 if (!s.PowerKnown && now >= s.NextPowerCheckAt) CheckPower(p, s);
                 if (s.Target == null || p.Link.Broken) return;
@@ -594,6 +632,13 @@ namespace MxBacklight
                 return;
             }
 
+            if (s.WelcomePending)
+            {
+                // Neither held nor refreshed until D1 has decided: a hold now would come before the arrival.
+                s.NextPulseAt = Math.Max(s.NextPulseAt, s.WelcomeDecideAt);
+                return;
+            }
+
             // The power source decides whether and how often to refresh: ask it first.
             if (!s.PowerKnown && now >= s.NextPowerCheckAt) CheckPower(p, s);
             if (s.Target == null || p.Link.Broken) return;
@@ -604,7 +649,8 @@ namespace MxBacklight
                 Release(p, s, BatteryLow(s) ? "the battery is low"
                     : (!wanted ? "this power source is left to the keyboard"
                     : (s.AfterAnimation ? "animation over"
-                    : (settings.SteadyLight ? "this keyboard is refreshed instead" : "steady light was switched off"))));
+                    : (s.Leftover ? "it was left on"
+                    : (settings.SteadyLight ? "this keyboard is refreshed instead" : "steady light was switched off")))));
                 // Not confirmed yet: nothing else is sent to this keyboard until it is.
                 if (s.Target == null || p.Link.Broken || NeedsRelease(p, s)) return;
             }
@@ -630,6 +676,8 @@ namespace MxBacklight
             {
                 foreach (Slot s in p.Slots)
                 {
+                    if (s.Target != null && s.WelcomePending) due = Math.Min(due, s.WelcomeDecideAt);
+                    if (s.Target != null && s.Welcome != Welcome.None && s.Playing == null && !displayOff && !paused && !asleep) due = Math.Min(due, s.WelcomeRetryAt);
                     if (s.Target == null) due = Math.Min(due, s.NextProbeAt);
                     else if (s.Playing != null) due = Math.Min(due, s.NextPulseAt);   // also while paused
                     else if (!pausedNow && !awayPause)
@@ -711,6 +759,7 @@ namespace MxBacklight
             }
 
             double now = HidppLink.NowMs;
+            NoteListings(groups.Keys, now);
             if (forced)
             {
                 // Something was plugged in, or the PC woke up: forget what was ruled out and look again.
@@ -766,6 +815,33 @@ namespace MxBacklight
             foreach (string key in stale) ignored.Remove(key);
         }
 
+        // Records when the scan first listed each interface, for D1's rule on Logi Flow: the mouse and the keyboard
+        // are listed together when Flow moves them. What was there at the engine's first scan did not connect while
+        // the engine looked, so its time is unknown.
+        private void NoteListings(ICollection<string> keys, double now)
+        {
+            foreach (string key in keys)
+            {
+                if (listedAt.ContainsKey(key)) continue;
+                if (!scannedOnce)
+                {
+                    listedAt[key] = double.NegativeInfinity;
+                    continue;
+                }
+                listedAt[key] = now;
+                listings.Add(new KeyValuePair<string, double>(key, now));
+            }
+            List<string> gone = new List<string>();
+            foreach (string key in listedAt.Keys)
+            {
+                if (!keys.Contains(key)) gone.Add(key);
+            }
+            foreach (string key in gone) listedAt.Remove(key);
+            listings.RemoveAll(delegate(KeyValuePair<string, double> e) { return now - e.Value > ListingsKeptMs; });
+            scannedOnce = true;
+            lastScanAt = now;
+        }
+
         private void WakeForNotification()
         {
             wake.Set();
@@ -796,6 +872,7 @@ namespace MxBacklight
             double now = HidppLink.NowMs;
             if (t != null)
             {
+                double offlineFor = s.OfflineSince >= 0 ? now - s.OfflineSince : -1;
                 s.Target = t;
                 s.State = SlotState.Keyboard;
                 s.OfflineSince = -1;
@@ -831,7 +908,20 @@ namespace MxBacklight
                 s.NextPulseAt = 0;                  // then refresh right away, if that power source is to be kept lit
                 Log(string.Format(CultureInfo.InvariantCulture,
                     "found {0} via {1} (backlight feature version {2})", Label(s), t.Transport, t.Version));
-                LookForLeftovers(p, s);
+                bool leftOn = LookForLeftovers(p, s);
+                // D1. Over Bluetooth the interface comes and goes with the keyboard, so the first find on it is a
+                // connect. Otherwise, a find after a while offline is one; a shorter gap is only a hiccup.
+                bool handed = handedAway.Remove(Key(p, s));
+                bool connect = (p.Link.UsagePage == 0xFF43 && !p.Found) || offlineFor >= ReceiverQuietMs;
+                p.Found = true;
+                if (connect && settings.Animations && HidppLink.NowMs - startedAt >= settings.WelcomeGraceSeconds * 1000.0)
+                {
+                    s.WelcomePending = true;
+                    s.ConnectedAt = HidppLink.NowMs;
+                    s.WelcomeDecideAt = s.ConnectedAt;
+                    s.WelcomeHandedAway = handed;
+                    s.WelcomeLeftover = leftOn;
+                }
                 PublishStatus();
                 return;
             }
@@ -856,25 +946,54 @@ namespace MxBacklight
         }
 
         // A keyboard whose own backlight is switched off comes from a hold that was not ended: this
-        // program was stopped hard, or the keyboard went away in the middle of it. Whatever is not held
-        // again right away is undone by the main loop (see Release). Changing nothing here.
-        private void LookForLeftovers(Port p, Slot s)
+        // program was stopped hard, or the keyboard went away in the middle of it. A light of the light test
+        // can also be left on by another computer: an Easy-Switch visit leaves it lit. Whatever is not held or
+        // animated right away is undone by the main loop (see Release). Changing nothing here, apart from the
+        // hidden switch, which looking for the light test switches on and off again.
+        // Returns whether a light of the light test was left on.
+        private bool LookForLeftovers(Port p, Slot s)
         {
             // Easy-Switch keys left with this program would do nothing until the keyboard is switched off
             // and on, and a hold that is ended switches the own backlight on before it gives the keys
             // back. So for someone who uses steady light the keys are asked about on every keyboard found,
             // whatever its own backlight says. Asking needs no hidden feature.
             if (settings.SteadyLight) Mark(p, s, Open.Keys);
+            bool leftOn = false;
+            // The light test only for someone who uses steady light or animations: the others never had it touched.
+            if (settings.SteadyLight || settings.Animations)
+            {
+                // Looking switches the hidden features on: marked first, so that a keyboard that stops answering
+                // in the middle is put right when it is seen again.
+                Mark(p, s, Open.Test);
+                string why;
+                int found = s.Target.LookForLeftover(out leftOn, out why);
+                if (found >= 0)
+                {
+                    s.SteadyChecked = true;
+                    s.SteadyCapable = found == 1;
+                    LogLightTestFound(s, why);
+                }
+                if (leftOn)
+                {
+                    s.Leftover = true;
+                    Log(Label(s) + ": a light of the light test was left on, by another computer or an earlier run. It is switched off unless the light is held or animated.");
+                }
+                else if (found >= 0)
+                {
+                    Unmark(p, s, Open.Test);        // read back: nothing on, the hidden switch off
+                }
+            }
             int error;
             byte[] config = s.Target.GetConfig(500, 2, out error);
-            if (config == null || config.Length < 3) return;    // asked again at the first refresh or hold
+            if (config == null || config.Length < 3) return leftOn;    // asked again at the first refresh or hold
             s.Config = config;
-            if (config[0] != 0) return;
+            if (config[0] != 0) return leftOn;
             Mark(p, s, Open.OwnLight | Open.Keys);
             // The light test only for someone who uses steady light: looking for it switches the hidden
             // features on, and the others never had it touched.
             if (settings.SteadyLight) Mark(p, s, Open.Test);
             Log(Label(s) + ": its own backlight is switched off, as a hold that was not ended leaves it. It is switched back on unless the light is held.");
+            return leftOn;
         }
 
         private bool StartsCareful(Port p)
@@ -998,6 +1117,12 @@ namespace MxBacklight
             if (found == 0) Unmark(p, s, Open.Test);
             s.SteadyChecked = true;
             s.SteadyCapable = found == 1;
+            LogLightTestFound(s, why);
+            return found;
+        }
+
+        private void LogLightTestFound(Slot s, string why)
+        {
             if (settings.SteadyLight)
             {
                 Log(Label(s) + (s.SteadyCapable
@@ -1014,7 +1139,6 @@ namespace MxBacklight
             {
                 Log(Label(s) + ": it came with " + s.Target.LightTestFound);
             }
-            return found;
         }
 
         // Keeps the light on through the factory light test. The first command switches the light on.
@@ -1062,6 +1186,7 @@ namespace MxBacklight
             s.Guard.Sent(BacklightOnly, now);
             s.Lit = true;
             s.AfterAnimation = false;
+            s.Leftover = false;
             s.Failures = 0;
             s.HoldCommands++;
             s.LastOk = DateTime.Now;
@@ -1146,6 +1271,24 @@ namespace MxBacklight
         }
 
         // The Easy-Switch keys come to this program while the light is held, see BacklightTarget.
+        // Whether the Easy-Switch keys can come to this program: 1 = yes, 0 = no, -1 = no answer, ask again.
+        // Asked once per keyboard found; the keys and the arrival's light both need it.
+        private int AskEasySwitch(Slot s)
+        {
+            if (s.SwitchKeysChecked) return s.SwitchKeysCapable ? 1 : 0;
+            string why;
+            int found = s.Target.FindEasySwitch(out why);
+            if (found < 0) return -1;
+            s.SwitchKeysChecked = true;
+            s.SwitchKeysCapable = found == 1;
+            if (!s.SwitchKeysCapable && settings.HandleEasySwitchKeys)
+            {
+                Log(Label(s) + ": its Easy-Switch keys stay with the keyboard (" + why
+                    + "). If it changes computers while the light is held, the light stays on over there.");
+            }
+            return found;
+        }
+
         private void TakeSwitchKeys(Port p, Slot s, bool expected)
         {
             BacklightTarget t = s.Target;
@@ -1166,25 +1309,13 @@ namespace MxBacklight
                 }
                 return;
             }
-            if (!s.SwitchKeysChecked)
+            int able = AskEasySwitch(s);
+            if (able < 0)
             {
-                string why;
-                int found = t.FindEasySwitch(out why);
-                if (found < 0)
-                {
-                    s.NextOwnCheckAt = HidppLink.NowMs + 1000;
-                    return;
-                }
-                s.SwitchKeysChecked = true;
-                s.SwitchKeysCapable = found == 1;
-                if (!s.SwitchKeysCapable)
-                {
-                    Log(Label(s) + ": its Easy-Switch keys stay with the keyboard (" + why
-                        + "). If it changes computers while the light is held, the light stays on over there.");
-                    return;
-                }
+                s.NextOwnCheckAt = HidppLink.NowMs + 1000;
+                return;
             }
-            if (!s.SwitchKeysCapable) return;
+            if (able == 0) return;
             Mark(p, s, Open.Keys);
             if (!t.DivertSwitchKeys(true, out changed, out error))
             {
@@ -1243,6 +1374,10 @@ namespace MxBacklight
             if (!t.SwitchHost(host))
             {
                 Log(Label(s) + ": could not tell the keyboard to change computers. Pressing the key again works: it is the keyboard's own again for a few seconds.");
+            }
+            else
+            {
+                handedAway.Add(Key(p, s));      // D1: when it is found again, it arrives
             }
             s.NextPulseAt = s.HandsOffUntil;
             PublishStatus();
@@ -1544,6 +1679,114 @@ namespace MxBacklight
             s.Guard = new FlashGuard();
             s.AfterAnimation = false;
             s.Lit = false;
+            s.WelcomePending = false;
+            s.Welcome = Welcome.None;
+            s.Leftover = false;
+        }
+
+        // ---- the welcome when a keyboard connects (D1) ------------------------------------
+
+        // Decides what plays for a keyboard just found. Rule 3 needs the scan to have had its chance to list the
+        // mouse, up to 2 s after the keyboard: until then nothing is decided (see Tend).
+        private void DecideWelcome(Port p, Slot s, double now)
+        {
+            long woke = Interlocked.Read(ref wokeAtMs);
+            double sinceWake = woke == long.MinValue ? -1 : Math.Max(0, (now - woke) / 1000.0);
+            bool settled = s.WelcomeHandedAway || s.WelcomeLeftover
+                || (sinceWake >= 0 && sinceWake < ConnectRule.WakeQuietSeconds);
+            double listed;
+            if (!listedAt.TryGetValue(p.Interface, out listed)) listed = double.NegativeInfinity;
+            double toOther = -1;
+            if (!settled && !double.IsNegativeInfinity(listed))
+            {
+                double waitUntil = listed + ConnectRule.TogetherSeconds * 1000.0;
+                if (lastScanAt < waitUntil)
+                {
+                    // Not yet: a scan after the 2 s tells whether the mouse came too.
+                    if (now >= waitUntil) scanSoon = true;
+                    s.WelcomeDecideAt = Math.Max(waitUntil, now + 50);
+                    return;
+                }
+                toOther = SecondsToOther(p, listed);
+            }
+            string why;
+            Welcome w = ConnectRule.Decide(s.WelcomeHandedAway, s.WelcomeLeftover, sinceWake, toOther, out why);
+            s.WelcomePending = false;
+            s.WelcomeRetryAt = 0;
+            if (w == Welcome.Hello && !settings.HelloAnimation) w = Welcome.None;
+            if (w == Welcome.Arrival && !settings.ArrivalAnimation) w = Welcome.None;
+            s.Welcome = w;
+            if (w != Welcome.None)
+            {
+                Log(Label(s) + ": connected, " + (w == Welcome.Hello ? "hello" : "arrival") + " plays (" + why + ")");
+            }
+            else if (settings.Verbose)
+            {
+                Log(Label(s) + ": connected, nothing plays (" + why + ")");
+            }
+        }
+
+        // Seconds between the first listing of this interface and the nearest first listing of another interface
+        // that holds no keyboard, such as the mouse; -1 when there is none. Bluetooth only: through a receiver the
+        // interface is the receiver's, listed long before.
+        private double SecondsToOther(Port p, double listed)
+        {
+            if (p.Link.UsagePage != 0xFF43) return -1;
+            HashSet<string> keyboards = new HashSet<string>();
+            foreach (Port q in ports)
+            {
+                foreach (Slot k in q.Slots)
+                {
+                    if (k.Target != null) keyboards.Add(q.Interface);
+                }
+            }
+            double best = -1;
+            foreach (KeyValuePair<string, double> e in listings)
+            {
+                if (e.Key == p.Interface || keyboards.Contains(e.Key)) continue;
+                double d = Math.Abs(e.Value - listed) / 1000.0;
+                if (best < 0 || d < best) best = d;
+            }
+            return best;
+        }
+
+        // Plays the welcome that was decided, once the display is on, nothing pauses and the keyboard may
+        // animate. One that cannot play within two minutes of the connect is dropped.
+        private void TryWelcome(Port p, Slot s)
+        {
+            double now = HidppLink.NowMs;
+            if (now - s.ConnectedAt > WelcomeWithinMs)
+            {
+                if (settings.Verbose) Log(Label(s) + ": the welcome did not get its chance, dropped");
+                s.Welcome = Welcome.None;
+                return;
+            }
+            if (displayOff || paused || asleep || now < s.WelcomeRetryAt) return;
+            if (!s.PowerKnown && now >= s.NextPowerCheckAt) CheckPower(p, s);
+            if (s.Target == null || p.Link.Broken) return;
+            if (!MayAnimate(p, s))
+            {
+                s.WelcomeRetryAt = now + 1000;
+                return;
+            }
+            if (s.Welcome == Welcome.Hello)
+            {
+                StartAnimation(s, AnimationLibrary.Hello, "hello", "switched on");
+            }
+            else
+            {
+                int host = -1;
+                int able = AskEasySwitch(s);
+                if (able < 0 && s.Target != null && !p.Link.Broken)
+                {
+                    s.WelcomeRetryAt = now + 1000;      // no answer: asked again, the arrival waits a little
+                    if (now - s.ConnectedAt < 5000) return;
+                }
+                if (able == 1) host = s.Target.CurrentHost;
+                StartAnimation(s, AnimationLibrary.Arrival(host), "arrival", "arrived");
+            }
+            s.Welcome = Welcome.None;
+            s.Leftover = false;         // the light test is this program's now
         }
 
         private static string Key(Port p, Slot s)
@@ -1602,6 +1845,7 @@ namespace MxBacklight
             if (!NeedsRelease(p, s))
             {
                 s.AfterAnimation = false;
+                s.Leftover = false;
                 return;
             }
             if (s.Holding)
@@ -1694,6 +1938,7 @@ namespace MxBacklight
             {
                 s.ReleaseFailures = 0;
                 s.AfterAnimation = false;
+                s.Leftover = false;
                 if (did.Count > 0) Log(Label(s) + ": " + string.Join(", ", did.ToArray()) + " (" + why + ")");
                 did.Clear();
                 return;

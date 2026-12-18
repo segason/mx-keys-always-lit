@@ -452,4 +452,51 @@ namespace MxBacklight
             return c;
         }
     }
+
+    /// <summary>What plays when a keyboard is found.</summary>
+    public enum Welcome { None, Hello, Arrival }
+
+    /// <summary>
+    /// D1 (docs/superpowers/specs/2026-12-09-animations-findings.md): what plays when a keyboard is found.
+    /// The keyboard sends no report when it is switched on, so this goes by evidence; the first rule that fits decides.
+    /// </summary>
+    public static class ConnectRule
+    {
+        /// <summary>No welcome within this many seconds after the PC woke up: it connects its devices again.</summary>
+        public const double WakeQuietSeconds = 30;
+
+        /// <summary>Logi Flow moves the mouse and the keyboard together: listed less than this many seconds apart.</summary>
+        public const double TogetherSeconds = 2;
+
+        /// <param name="handedAway">This program sent the keyboard to another computer with an Easy-Switch key since it last had it.</param>
+        /// <param name="leftover">A light of the light test was left on (LookForLeftover).</param>
+        /// <param name="secondsSinceWake">Since the PC last woke up; below 0 when it did not since the engine started.</param>
+        /// <param name="secondsToOther">Between the first listing of the keyboard's interface and the nearest first listing
+        /// of another HID++ interface that is not a backlit keyboard; below 0 when there is none or it is not known.</param>
+        public static Welcome Decide(bool handedAway, bool leftover, double secondsSinceWake, double secondsToOther, out string why)
+        {
+            if (handedAway)
+            {
+                why = "it was sent to another computer with an Easy-Switch key";
+                return Welcome.Arrival;
+            }
+            if (leftover)
+            {
+                why = "a light of the light test was left on";
+                return Welcome.Arrival;
+            }
+            if (secondsSinceWake >= 0 && secondsSinceWake < WakeQuietSeconds)
+            {
+                why = "the PC woke up less than 30 s ago";
+                return Welcome.None;
+            }
+            if (secondsToOther >= 0 && secondsToOther < TogetherSeconds)
+            {
+                why = "another device connected with it, as Logi Flow does";
+                return Welcome.Arrival;
+            }
+            why = "no sign that it comes from another computer";
+            return Welcome.Hello;
+        }
+    }
 }
