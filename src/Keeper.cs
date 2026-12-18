@@ -324,6 +324,12 @@ namespace MxBacklight
             }
         }
 
+        /// <summary>Why the away animations play, such as "Windows is locked"; meaningful while Show is Away.</summary>
+        public string AwayWhy
+        {
+            get { return awayWhy; }
+        }
+
         /// <summary>What the keyboards show by the away rules: as usual, the away animations, or dark until somebody is back.</summary>
         public Show Show
         {

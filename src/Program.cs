@@ -1,5 +1,5 @@
 // The tray program around the keep-alive engine: an icon near the clock with the battery switch,
-// the steady light switch, pause, "start with Windows", the settings file and the log.
+// the steady light and animations switches, pause, "start with Windows", the settings file and the log.
 // Written in C# 5 so that the compiler that ships with Windows can build it.
 using System;
 using System.Collections.Generic;
@@ -337,8 +337,77 @@ Verbose = no
     }
 
     /// <summary>
-    /// A window that is never shown. It hears Windows announce that devices came or went, and that
-    /// the display was switched off or on.
+    /// The active power plan's timeouts and lid action, for the power source asked about. Each value is -1
+    /// when it cannot be read.
+    /// </summary>
+    public static class PowerPlan
+    {
+        private static readonly Guid SleepGroup = new Guid("238c9fa8-0aad-41ed-83f4-97be242c8f20");
+        private static readonly Guid SleepTimeout = new Guid("29f6c1db-86da-48c5-9fdb-f2b67b1f44da");
+        private static readonly Guid ButtonsGroup = new Guid("4f971e89-eebd-4455-a8de-9e59040e7347");
+        private static readonly Guid LidActionSetting = new Guid("5ca83367-6e45-459f-a27b-476b1d01c936");
+        private static readonly Guid VideoGroup = new Guid("7516b95f-f776-4464-8c53-06167f40cc99");
+        private static readonly Guid DisplayTimeout = new Guid("3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e");
+        private static readonly Guid DisplayTimeoutLocked = new Guid("8ec4b3a5-6868-48c2-be75-4f3044be88a7");
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerGetActiveScheme(IntPtr userRootPowerKey, out IntPtr activePolicyGuid);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerReadACValueIndex(IntPtr rootPowerKey, ref Guid schemeGuid, ref Guid subGroupGuid, ref Guid settingGuid, out uint value);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerReadDCValueIndex(IntPtr rootPowerKey, ref Guid schemeGuid, ref Guid subGroupGuid, ref Guid settingGuid, out uint value);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        /// <summary>Seconds of no input before Windows sleeps; 0 = never.</summary>
+        public static int SleepTimeoutSeconds(bool onBattery)
+        {
+            return Read(SleepGroup, SleepTimeout, onBattery);
+        }
+
+        /// <summary>What closing the lid does: 0 = nothing, 1 = sleep, 2 = hibernate, 3 = shut down.</summary>
+        public static int LidAction(bool onBattery)
+        {
+            return Read(ButtonsGroup, LidActionSetting, onBattery);
+        }
+
+        /// <summary>Seconds of no input before the display goes off, the one for a locked PC while locked; 0 = never.</summary>
+        public static int DisplayTimeoutSeconds(bool onBattery, bool locked)
+        {
+            return Read(VideoGroup, locked ? DisplayTimeoutLocked : DisplayTimeout, onBattery);
+        }
+
+        private static int Read(Guid group, Guid setting, bool onBattery)
+        {
+            IntPtr active = IntPtr.Zero;
+            try
+            {
+                if (PowerGetActiveScheme(IntPtr.Zero, out active) != 0 || active == IntPtr.Zero) return -1;
+                Guid scheme = (Guid)Marshal.PtrToStructure(active, typeof(Guid));
+                uint value;
+                uint error = onBattery
+                    ? PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref group, ref setting, out value)
+                    : PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref group, ref setting, out value);
+                if (error != 0) return -1;
+                return value > int.MaxValue ? int.MaxValue : (int)value;
+            }
+            catch
+            {
+                return -1;
+            }
+            finally
+            {
+                if (active != IntPtr.Zero) LocalFree(active);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A window that is never shown. It hears Windows announce that devices came or went, that the
+    /// display was switched off or on, and that the lid was closed or opened.
     /// </summary>
     internal sealed class DeviceWatcher : Form
     {
@@ -350,6 +419,9 @@ Verbose = no
         // GUID_CONSOLE_DISPLAY_STATE: 0 = the display is off, 1 = on, 2 = dimmed.
         private static readonly Guid ConsoleDisplayState = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
 
+        // GUID_LIDSWITCH_STATE_CHANGE: 0 = the lid is closed, 1 = open. Windows sends the state once at registration.
+        private static readonly Guid LidSwitchState = new Guid("ba3e0f4d-b817-4094-a2d1-d56379e6a0f3");
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr RegisterPowerSettingNotification(IntPtr recipient, ref Guid setting, int flags);
 
@@ -358,11 +430,15 @@ Verbose = no
         private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
 
         private IntPtr displayNotification = IntPtr.Zero;
+        private IntPtr lidNotification = IntPtr.Zero;
 
         public event EventHandler DevicesChanged;
 
         /// <summary>The display was switched on (true) or off (false). Also raised once at the start.</summary>
         public event Action<bool> DisplayChanged;
+
+        /// <summary>The lid was opened (true) or closed (false). Raised once at the start on a PC with a lid.</summary>
+        public event Action<bool> LidChanged;
 
         public DeviceWatcher()
         {
@@ -386,12 +462,29 @@ Verbose = no
             catch { }
         }
 
+        /// <summary>Asks Windows to tell this window about the lid. Call once the events are subscribed.</summary>
+        public void WatchLid()
+        {
+            if (lidNotification != IntPtr.Zero) return;
+            try
+            {
+                Guid setting = LidSwitchState;
+                lidNotification = RegisterPowerSettingNotification(Handle, ref setting, 0);
+            }
+            catch { }
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (displayNotification != IntPtr.Zero)
             {
                 try { UnregisterPowerSettingNotification(displayNotification); } catch { }
                 displayNotification = IntPtr.Zero;
+            }
+            if (lidNotification != IntPtr.Zero)
+            {
+                try { UnregisterPowerSettingNotification(lidNotification); } catch { }
+                lidNotification = IntPtr.Zero;
             }
             base.Dispose(disposing);
         }
@@ -421,6 +514,12 @@ Verbose = no
                         Action<bool> handler = DisplayChanged;
                         if (handler != null) handler(on);
                     }
+                    else if (setting == LidSwitchState && length >= 4)
+                    {
+                        bool open = Marshal.ReadInt32(m.LParam, 20) != 0;
+                        Action<bool> handler = LidChanged;
+                        if (handler != null) handler(open);
+                    }
                 }
                 catch { }
             }
@@ -438,10 +537,12 @@ Verbose = no
         private readonly ToolStripMenuItem statusItem;
         private readonly ToolStripMenuItem batteryItem;
         private readonly ToolStripMenuItem steadyItem;
+        private readonly ToolStripMenuItem animationsItem;
         private readonly ToolStripMenuItem pauseItem;
         private readonly ToolStripMenuItem autostartItem;
         private readonly System.Windows.Forms.Timer statusTimer;
         private readonly System.Windows.Forms.Timer rescanTimer;
+        private readonly System.Windows.Forms.Timer sleepTimer;
         private readonly DeviceWatcher watcher;
         private readonly Icon iconOn;
         private readonly Icon iconOff;
@@ -450,10 +551,25 @@ Verbose = no
         private readonly RegisteredWaitHandle quitWait;
         private bool closing;
         private bool displayKnown;
+        private bool lidClosed;
+
+        // D2: the away animations and the goodbye end this many seconds before Windows sleeps on its timer.
+        private const int SleepMarginSeconds = 10;
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool DestroyIcon(IntPtr handle);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
 
         public TrayApp(FileLog log)
         {
@@ -477,6 +593,10 @@ Verbose = no
             steadyItem.CheckOnClick = true;
             steadyItem.Checked = settings.SteadyLight;
             steadyItem.Click += delegate { SetSteadyLight(steadyItem.Checked); };
+            animationsItem = new ToolStripMenuItem("Animations");
+            animationsItem.CheckOnClick = true;
+            animationsItem.Checked = settings.Animations;
+            animationsItem.Click += delegate { SetAnimations(animationsItem.Checked); };
             pauseItem = new ToolStripMenuItem("Pause");
             pauseItem.CheckOnClick = true;
             pauseItem.Click += delegate { keeper.Paused = pauseItem.Checked; UpdateStatus(); };
@@ -492,7 +612,7 @@ Verbose = no
             menu = new ContextMenuStrip();
             menu.Items.AddRange(new ToolStripItem[]
             {
-                statusItem, new ToolStripSeparator(), batteryItem, steadyItem, pauseItem, autostartItem, new ToolStripSeparator()
+                statusItem, new ToolStripSeparator(), batteryItem, steadyItem, animationsItem, pauseItem, autostartItem, new ToolStripSeparator()
             });
             if (settings.Verbose)
             {
@@ -517,7 +637,14 @@ Verbose = no
             rescanTimer.Tick += delegate { rescanTimer.Stop(); keeper.RescanSoon(); };
             watcher.DevicesChanged += delegate { rescanTimer.Stop(); rescanTimer.Start(); };
             watcher.DisplayChanged += OnDisplayChanged;
+            watcher.LidChanged += OnLidChanged;
             watcher.WatchDisplay();
+            watcher.WatchLid();
+
+            // The away animations end shortly before Windows sleeps (D2, D3).
+            sleepTimer = new System.Windows.Forms.Timer();
+            sleepTimer.Interval = 1000;
+            sleepTimer.Tick += delegate { CheckSleepSoon(); };
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             SystemEvents.SessionEnding += OnSessionEnding;
@@ -533,6 +660,7 @@ Verbose = no
 
             keeper.Start();
             statusTimer.Start();
+            sleepTimer.Start();
             if (firstRun)
             {
                 tray.ShowBalloonTip(10000, Program.AppName,
@@ -589,6 +717,80 @@ Verbose = no
             UpdateStatus();
         }
 
+        private void SetAnimations(bool on)
+        {
+            if (on)
+            {
+                string keys = settings.HandleEasySwitchKeys
+                    ? "  -  While the away animations play, the Easy-Switch keys (1, 2, 3) come to this program, which hands the light back "
+                      + "before it changes computers. Pairing a new device needs a pause first.\r\n"
+                    : "";
+                DialogResult answer = MessageBox.Show(
+                    "Animations play the keyboard's lights in patterns: while you are away (when Windows is locked), when the keyboard "
+                    + "is switched on or arrives from another computer, and before the light goes out.\r\n\r\n"
+                    + "  -  They use the keyboard's factory light test, a command that Logitech does not document, also when steady light "
+                    + "is off. It is not stored in the keyboard, and switching the keyboard off and on ends it.\r\n"
+                    + "  -  On battery they empty the keyboard sooner.\r\n"
+                    + "  -  They flash: the whole backlight switches on and off, at most twice a second.\r\n"
+                    + keys
+                    + "\r\nSwitch animations on?",
+                    Program.AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (answer != DialogResult.Yes)
+                {
+                    animationsItem.Checked = false;
+                    return;
+                }
+            }
+            settings.Animations = on;
+            SettingsFile.Save(settingsPath, "Animations", on ? "yes" : "no", log.Write);
+            log.Write("animations: " + (on ? "yes" : "no"));
+            keeper.SettingsChanged();
+            UpdateStatus();
+        }
+
+        // Whether Windows is about to sleep: the lid is closed and closing it does something, or the idle time comes
+        // within SleepMarginSeconds of the sleep timeout, or (D3) on battery of the display timeout. Each value is
+        // read for the current power source.
+        private void CheckSleepSoon()
+        {
+            if (closing) return;
+            bool battery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
+            double idle = IdleSeconds();
+            string why = null;
+            if (lidClosed && PowerPlan.LidAction(battery) > 0) why = "the lid is closed";
+            if (why == null)
+            {
+                int sleep = PowerPlan.SleepTimeoutSeconds(battery);
+                if (sleep > 0 && idle >= sleep - SleepMarginSeconds) why = "Windows sleeps in " + Math.Max(0, (int)(sleep - idle)) + " s";
+            }
+            if (why == null && battery)
+            {
+                int display = PowerPlan.DisplayTimeoutSeconds(true, keeper.Locked);
+                if (display > 0 && idle >= display - SleepMarginSeconds) why = "the display goes off in " + Math.Max(0, (int)(display - idle)) + " s, on battery";
+            }
+            bool soon = why != null;
+            if (soon == keeper.SleepSoon) return;
+            if (settings.Verbose) log.Write(soon ? "sleep coming: " + why : "sleep no longer coming");
+            keeper.SleepSoon = soon;
+        }
+
+        private static double IdleSeconds()
+        {
+            LASTINPUTINFO info = new LASTINPUTINFO();
+            info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+            if (!GetLastInputInfo(ref info)) return 0;
+            uint ms = unchecked((uint)Environment.TickCount - info.dwTime);      // also right once the tick count wraps
+            return ms / 1000.0;
+        }
+
+        private void OnLidChanged(bool open)
+        {
+            if (lidClosed == !open) return;
+            lidClosed = !open;
+            if (settings.Verbose) log.Write(open ? "the lid is open" : "the lid is closed");
+            CheckSleepSoon();
+        }
+
         private void OnQuitRequested(object state, bool timedOut)
         {
             try { watcher.BeginInvoke(new MethodInvoker(Shutdown)); } catch { }
@@ -633,10 +835,35 @@ Verbose = no
             string text;
             string tip;
             PauseCause cause = keeper.Cause;
+            Show shown = keeper.Show;
+            KeyboardStatus playing = null;      // one playing hello, arrival or goodbye
+            bool away = false;                  // one playing the away animations
+            foreach (KeyboardStatus k0 in keyboards)
+            {
+                if (string.IsNullOrEmpty(k0.Animation)) continue;
+                lit = true;                     // an animation counts as lit
+                if (k0.Animation == "away") away = true;
+                else if (playing == null) playing = k0;
+            }
             if (cause == PauseCause.User)
             {
                 text = "Paused";
                 tip = Program.AppName + ": paused";
+            }
+            else if (playing != null)
+            {
+                text = playing.Name + ": animation " + playing.Animation;
+                tip = text;
+            }
+            else if (shown == Show.Away && away)
+            {
+                text = "Away animations playing (" + keeper.AwayWhy + ")";
+                tip = Program.AppName + ": away animations playing";
+            }
+            else if (shown == Show.Dark)
+            {
+                text = "Paused: the away animations are over";
+                tip = Program.AppName + ": paused, the away animations are over";
             }
             else if (cause != PauseCause.None)
             {
@@ -688,6 +915,7 @@ Verbose = no
             if (pauseItem.Checked != keeper.Paused) pauseItem.Checked = keeper.Paused;
             if (batteryItem.Checked != settings.KeepLitOnBattery) batteryItem.Checked = settings.KeepLitOnBattery;
             if (steadyItem.Checked != settings.SteadyLight) steadyItem.Checked = settings.SteadyLight;
+            if (animationsItem.Checked != settings.Animations) animationsItem.Checked = settings.Animations;
             string batteryText = BatteryItemText();
             if (batteryItem.Text != batteryText) batteryItem.Text = batteryText;
             Icon wanted = lit ? iconOn : iconOff;
@@ -705,7 +933,7 @@ Verbose = no
         {
             if (closing) return;
             closing = true;
-            try { statusTimer.Stop(); rescanTimer.Stop(); } catch { }
+            try { statusTimer.Stop(); rescanTimer.Stop(); sleepTimer.Stop(); } catch { }
             try { tray.Visible = false; } catch { }
             try
             {

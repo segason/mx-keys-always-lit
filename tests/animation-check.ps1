@@ -204,6 +204,19 @@ try {
     Check 'connect, the mouse 2 s apart' (Welcome-Of $false $false -1 2) $HELLO
     Check 'connect, alone' (Welcome-Of $false $false -1 -1) $HELLO
     Check 'connect, alone, long after a wake' (Welcome-Of $false $false 3600 -1) $HELLO
+
+    # The power plan as the program reads it, against powercfg. powercfg's last two hex values are the AC and
+    # the DC index, in any Windows language. /qh, because some power plans hide the lid action from /q.
+    function Powercfg-Value([string]$sub, [string]$setting, [bool]$dc) {
+        $vals = @(powercfg /qh SCHEME_CURRENT $sub $setting | Select-String '0x[0-9a-fA-F]+\s*$' | ForEach-Object { $_.Matches[0].Value.Trim() })
+        return [Convert]::ToInt32($vals[$(if ($dc) { -1 } else { -2 })], 16)
+    }
+    $pp = [MxBacklight.PowerPlan]
+    Check 'power plan, sleep on battery' ([string]$pp::SleepTimeoutSeconds($true)) ([string](Powercfg-Value 'SUB_SLEEP' 'STANDBYIDLE' $true))
+    Check 'power plan, sleep on the charger' ([string]$pp::SleepTimeoutSeconds($false)) ([string](Powercfg-Value 'SUB_SLEEP' 'STANDBYIDLE' $false))
+    Check 'power plan, lid on battery' ([string]$pp::LidAction($true)) ([string](Powercfg-Value 'SUB_BUTTONS' 'LIDACTION' $true))
+    Check 'power plan, display when locked, on battery' ([string]$pp::DisplayTimeoutSeconds($true, $true)) ([string](Powercfg-Value 'SUB_VIDEO' 'VIDEOCONLOCK' $true))
+    Check 'power plan, display, on the charger' ([string]$pp::DisplayTimeoutSeconds($false, $false)) ([string](Powercfg-Value 'SUB_VIDEO' 'VIDEOIDLE' $false))
 }
 catch {
     $script:Fails++
