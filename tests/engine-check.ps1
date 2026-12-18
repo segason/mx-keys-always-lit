@@ -431,6 +431,25 @@ try {
     Find-Features
     Expect-Free '0 before'
 
+    # The light test as frames, and what a visit to another computer leaves behind.
+    $why = ''; $e = 0; $leftOn = $false   # not $left: PowerShell names ignore case, and $LEFT is the log pattern below
+    Check '0a find the light test' ([string]$script:T.FindLightTest([ref]$why)) '1'
+    Check '0a lights listed' (Hex $script:T.LightTestLights 3) '1b 00 07'
+    Check '0a show a frame' ([string]$script:T.LightTestShow([byte[]](0x01, 0, 0x02), [ref]$e)) 'True'
+    Check '0a frame read back' (Read-Test) '01 00 02'
+    [void]$script:T.LightTestShow([byte[]](0xFF, 0xFF, 0xFF), [ref]$e)
+    Check '0a bits outside the list are masked' (Read-Test) '1b 00 07'
+    Check '0a end' ([string]$script:T.LightTestRelease([ref]$e)) 'True'
+    Expect-Free '0a'
+    Set-Switch 1; [void](Req $script:iTest 2 ([byte[]](0x01, 0, 0x04))); Set-Switch 0    # as an Easy-Switch visit leaves it
+    $fresh = [MxBacklight.BacklightTarget]::Probe($script:T.Link, $script:T.Device, 800, 2)
+    Check '0b leftover found' ("$($fresh.LookForLeftover([ref]$leftOn, [ref]$why)) $leftOn") '1 True'
+    Check '0b leftover ended' ([string]$fresh.LightTestRelease([ref]$e)) 'True'
+    Expect-Free '0b'
+    $fresh = [MxBacklight.BacklightTarget]::Probe($script:T.Link, $script:T.Device, 800, 2)
+    Check '0c nothing left' ("$($fresh.LookForLeftover([ref]$leftOn, [ref]$why)) $leftOn") '1 False'
+    Check '0c hidden switch off again' (Read-Switch) '0'
+
     $s = New-Settings
     $k = New-Object MxBacklight.Keeper($s, [EngineLog]::Sink())
     Expect-Hold '1 start' { $k.Start() }

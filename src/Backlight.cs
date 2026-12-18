@@ -320,6 +320,13 @@ namespace MxBacklight
         //   cannot be told from the late answer to an earlier "set". And a keyboard that gets two
         //   commands in one Bluetooth radio slot only acts on the second. Together that once left a
         //   test on that had been "ended": the end of a test is therefore read back, not assumed.
+        //
+        // The light map, measured 2026-12-09 on the same keyboard. Byte 1: 0x01 battery light green,
+        // 0x02 red, both together orange, 0x08 Caps Lock, 0x10 the backlight. Byte 2 is always 0.
+        // Byte 3: 0x01, 0x02, 0x04 the lights of Easy-Switch 1, 2 and 3. The animations play frames of
+        // these bits (Animations.cs); every frame is masked with the list of function 0, so that a bit
+        // the keyboard does not list is never sent. Lighting the battery light does not change the
+        // brightness of the keys.
 
         private const int HiddenSwitchFeature = 0x1E00;
         private const int LightTestFeature = 0x18A1;
@@ -331,8 +338,14 @@ namespace MxBacklight
         private int lightTestIndex;
         private bool hiddenOn;                  // the switch is on because of us
 
-        /// <summary>The backlight was switched on through the factory light test and not released since.</summary>
+        /// <summary>Lights were switched on through the factory light test (the backlight or a frame) and not released since.</summary>
         public bool LightTestOn { get; private set; }
+
+        /// <summary>The lights the light test lists (function 0, three bytes), recorded by FindLightTest; null before that.</summary>
+        public byte[] LightTestLights { get; private set; }
+
+        /// <summary>The first FindLightTest found the hidden switch on: something else switched it on, here or on another computer.</summary>
+        public bool HiddenFoundOn { get; private set; }
 
         /// <summary>
         /// The last LightTestHold found that the keyboard had forgotten the hidden switch: it was switched
@@ -373,6 +386,7 @@ namespace MxBacklight
                 byte[] was = CallFeature(hiddenIndex, 0, null, 700, 2, false, out error);
                 LightTestFound = was == null || was.Length < 1 ? "hidden features unknown"
                     : (was[0] != 0 ? "hidden features on" : "hidden features off");
+                HiddenFoundOn = was != null && was.Length >= 1 && was[0] != 0;
             }
             if (!SwitchHidden(true, out error))
             {
@@ -384,6 +398,10 @@ namespace MxBacklight
             {
                 // The switch did not take: its answer was that of an earlier command. Once more.
                 lights = CallFeature(lightTestIndex, 0, null, 700, 2, false, out error);
+            }
+            if (lights != null)
+            {
+                LightTestLights = new byte[] { lights.Length > 0 ? lights[0] : (byte)0, lights.Length > 1 ? lights[1] : (byte)0, lights.Length > 2 ? lights[2] : (byte)0 };
             }
             if (lights == null)
             {
@@ -423,12 +441,22 @@ namespace MxBacklight
         /// </summary>
         public bool LightTestHold(out int error)
         {
+            return LightTestShow(new byte[] { LightTestBacklight, 0, 0 }, out error);
+        }
+
+        /// <summary>
+        /// Sets the light test to these lights, masked with the lights it lists (byte 2 always 0), and waits
+        /// for the answer: one frame of an animation, or the backlight alone for a hold. Rearms the hidden
+        /// switch when the keyboard has forgotten it, as LightTestHold always did. Call FindLightTest first.
+        /// </summary>
+        public bool LightTestShow(byte[] lights, out int error)
+        {
             error = NoBacklight;
             Rearmed = false;
             if (hiddenIndex <= 0 || lightTestIndex <= 0) return false;
+            byte[] frame = Masked(lights);
             if (!hiddenOn && !SwitchHidden(true, out error)) return false;
-            byte[] on = new byte[] { LightTestBacklight, 0, 0 };
-            byte[] r = CallFeature(lightTestIndex, 2, on, 700, 2, false, out error);
+            byte[] r = CallFeature(lightTestIndex, 2, frame, 700, 2, false, out error);
             if (r == null && error == NotAllowed)
             {
                 // The keyboard has forgotten the switch, as it does when it is switched off and on,
@@ -436,11 +464,70 @@ namespace MxBacklight
                 hiddenOn = false;
                 Rearmed = true;
                 if (!SwitchHidden(true, out error)) return false;
-                r = CallFeature(lightTestIndex, 2, on, 700, 2, false, out error);
+                r = CallFeature(lightTestIndex, 2, frame, 700, 2, false, out error);
             }
             if (r == null) return false;
             LightTestOn = true;
             return true;
+        }
+
+        // Only the lights the keyboard listed; before the list is known, only the light map.
+        private byte[] Masked(byte[] lights)
+        {
+            byte[] list = LightTestLights ?? new byte[] { 0x1B, 0, 0x07 };
+            byte[] frame = new byte[3];
+            if (lights == null) return frame;
+            if (lights.Length > 0) frame[0] = (byte)(lights[0] & list[0]);
+            if (lights.Length > 2) frame[2] = (byte)(lights[2] & list[2]);
+            return frame;
+        }
+
+        /// <summary>
+        /// Whether a keyboard that was just found carries something of the light test: from another computer
+        /// that runs this program, from a run of this program that ended hard, or from an animation cut off.
+        /// leftOn: the hidden switch was on, or the test has a light on. Then the hidden switch stays on and
+        /// LightTestArmed is true, so that a release ends it. With nothing left on, the hidden switch is
+        /// switched off again and read back. Returns FindLightTest's 1, 0 or -1, and -1 when the switch does
+        /// not read back as off or the state cannot be read.
+        /// </summary>
+        public int LookForLeftover(out bool leftOn, out string why)
+        {
+            leftOn = false;
+            int found = FindLightTest(out why);
+            if (found != 1) return found;
+            int error;
+            byte[] state = CallFeature(lightTestIndex, 1, null, 700, 2, false, out error);
+            bool testOn = state != null && state.Length >= 3 && (state[0] != 0 || state[1] != 0 || state[2] != 0);
+            if (HiddenFoundOn || testOn)
+            {
+                leftOn = true;
+                // A state that could not be read may hide a light: the release reads it back anyway.
+                if (testOn || state == null || state.Length < 3) LightTestOn = true;
+                return 1;
+            }
+            if (state == null || state.Length < 3)
+            {
+                why = "the state of the light test could not be read (error " + error + ")";
+                int ignored;
+                SwitchHidden(false, out ignored);     // as it was found
+                return -1;
+            }
+            // Nothing left on: the hidden switch goes off again, as it was found, and is read back.
+            for (int round = 0; round < 5; round++)
+            {
+                Link.StashPending();
+                byte[] r = CallFeature(hiddenIndex, 1, new byte[] { 0 }, 700, 2, false, out error);
+                if (r == null) continue;
+                Link.StashPending();
+                byte[] check = CallFeature(hiddenIndex, 0, null, 700, 2, false, out error);
+                if (check != null && check.Length >= 1 && check[0] == 0)
+                {
+                    hiddenOn = false;
+                    return 1;
+                }
+            }
+            why = "the hidden switch did not read back as off";
+            return -1;
         }
 
         /// <summary>
