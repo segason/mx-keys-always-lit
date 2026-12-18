@@ -1,9 +1,11 @@
-# Animations: findings of the try-out
+# Animations: findings of the try-out and the measurements
 
-Dates: 2026-12-09 to 2026-12-11. With the owner, on their MX Keys (Bluetooth, BACKLIGHT2 version 1), the program paused. This answers Unknowns 2 and 3 of the design (`2026-12-09-animations-design.md`) and gives the frame tables the engine uses.
+Dates: 2026-12-09 to 2026-12-11. With the owner, on their MX Keys (Bluetooth, BACKLIGHT2 version 1), the program paused. This answers Unknowns 2 and 3 of the design (`2026-12-09-animations-design.md`) and gives the frame tables the engine uses. The last part, from a logger that ran 2026-12-11 to 12-15, answers what it can of Unknowns 1, 4 and 5 and sets D1 to D3.
 
 In short:
 
+- **D1:** arrival when the keyboard shows it comes from another computer, or when the mouse came with it (Logi Flow); nothing within 30 s of a wake; hello otherwise. No report from the keyboard tells that it was switched on.
+- **D2:** 10 s, not measured. **D3:** yes, not measured.
 - **D4:** lighting the battery light does not change the keys' brightness.
 - **D5:** the seven tables below: every frame 25 % longer than in the first draft, and a trail on the wave and on the sweeps of hello and goodbye.
 - **D6:** 100 ms.
@@ -177,3 +179,57 @@ The radio is not always awake once the first frame is answered: in two cases the
 - Before the first frame of a play, wake the radio: send reads until one is answered within 100 ms (for at most about 2 s), then send the first frame and start the clock at its answer.
 - The first frame waits up to 1.6 s for its answer before it is sent again. With 0.7 s the resend can share a radio slot with the first send, and the keyboard acts only on the second of two commands in one slot.
 - The reads cost battery while an animation plays, about 20 a second. Not measured; small next to the lit LEDs. The README's note on the radio says so (Task 10).
+
+## Connects, the lock screen and standby (Task 2)
+
+The guided sessions were not run: on 2026-12-18 the owner chose to stop the hands-on tests. What is known comes from a read-only logger (`measure.cs`, kept outside the repo, software id `0x07`, no set command). It ran on this laptop from 2026-12-11 11:54 until Windows shut down on 2026-12-15 02:39, on the charger, while the owner used both laptops as usual and the program (1.2) ran on both. It wrote 612,248 heartbeats, 500 ms apart, and none came more than 3 s after the one before. So in those four days this laptop never slept, its display never went off, and it was never locked. The log speaks to the connects only.
+
+### Connects
+
+Besides the start of the log, the keyboard's interface was listed 9 times:
+
+| When | Before | The mouse's interface | Found |
+|---|---|---|---|
+| 12-11 13:57:42 | gone 0.2 s earlier; nothing touched for 2.4 h | not listed | 1.9 s after it was listed |
+| 12-11 16:16:29 | gone 8 min | 13.7 s later, with the first input | 2.8 s |
+| 12-11 19:00:57 | gone 2 h 44 min | 0.11 s before | 1.3 s |
+| 12-11 22:46:34 | gone 3 h 45 min | 0.44 s before | 4.3 s |
+| 12-11 22:49:49 | gone 3 min | 0.43 s before | 2.7 s |
+| 12-14 22:31:46 | gone almost 3 days | 0.11 s after | 5.4 s |
+| 12-14 22:50:45 | gone 18 min | the same moment | 10.4 s |
+| 12-15 00:42:58 | gone 1 h 51 min | 0.45 s before | 1.1 s |
+| 12-15 02:36:27 | gone 1 h 53 min; then listed, gone and listed again three times in 2.6 s | 4.3 s after the third listing | 0.65 s after the third |
+
+"Found" is the probe the engine uses too (`BacklightTarget.Probe`); the slow ones got no answer at first and tried again 3 s later.
+
+- **Logi Flow is easy to see.** Six times the mouse's interface (`046D:B042`, the same usage page `FF43`) was listed within 0.45 s of the keyboard's, and the stay was short, 8 to 77 s. Five of the six ended the same way: the mouse's interface went 0.6 to 1.6 s before the keyboard's. The pointer crosses to this screen, the mouse follows it and the keyboard follows the mouse. The mouse never came with the keyboard otherwise.
+- **No `0x1D4B` report** came in the four days, on any connect.
+- **Every connect sends the same two reports.** When the logger had the interface open in time (13:57, 16:16, 19:00, 02:36: open within 3 ms of the listing), the keyboard sent two reports 0.18 to 0.42 s after it was listed, before anything asked it: a battery event (`0x1000`) and an event of the feature at index 14 (function 0, first byte `01`; a feature the program does not use). The connect at 13:57, which nobody caused, sent the same two. On the other connects the logger opened the interface 0.5 to 9.5 s late, after those reports. So no report singles out a keyboard that was switched on.
+- **An untouched keyboard stays connected** while the program runs: from 11:54 to 16:08 with no input at all on this laptop, apart from the drop of 0.2 s at 13:57. At 16:08 it left for 8 minutes with no input here; the owner was probably at the other laptop.
+
+### The lock screen and standby
+
+Not measured. Whether Windows counts input on the lock screen (step e) stays open; the design's fallback covers both answers. How long the program runs after the display goes off on battery (steps f to h) is not known on either laptop: this laptop's battery reads 0 % and does not charge, so it cannot run on battery. The other laptop's power settings were not read.
+
+## Decisions D1 to D3
+
+**D1, what plays when a keyboard is found** (Task 8). The first rule that fits decides:
+
+1. **Arrival**, when there is evidence that the keyboard comes from another computer: this program handed it away with an Easy-Switch press since it last had it, or `LookForLeftover` (Task 6) finds something of the light test left on.
+2. **Nothing**, when the keyboard is found within 30 s after the PC woke up.
+3. **Arrival**, when the engine's scan first listed another Logitech HID++ interface that is not a backlit keyboard (the mouse) less than 2 s before or after it first listed the keyboard's. Logi Flow moves both.
+4. **Hello** otherwise.
+
+Rule 3 is new, from the log. Rule 2 comes before it because a PC that wakes up connects its mouse and keyboard again at about the same time. The plan's rule on a report of switching on falls away: there is none. Its rule 4 holds: the keyboard does not disconnect when it is merely untouched, so a keyboard that connects without evidence was most likely switched on.
+
+What this gets wrong:
+
+- An Easy-Switch move made with the keyboard's own key, while no away cycle holds the keys, from a computer that left nothing lit, plays hello: the keyboard arrives alone, like one switched on.
+- A drop of a moment, like the one at 13:57, plays hello. It happened once in four days, while nobody was there.
+- A keyboard switched on less than 2 s from the mouse connecting plays arrival.
+
+Task 8 can write D1 as a function of these facts (handed away, a leftover, seconds since the wake, seconds between the two listings), so that `tests\animation-check.ps1` checks it without a keyboard or a mouse.
+
+**D2** = 10 (`SleepMarginSeconds`). Not measured; the plan's default.
+
+**D3** = yes. Not measured; yes is the safe side. On battery the away cycle then also ends before the display timeout, with the goodbye, so that Windows cannot stop the program in the middle of a frame and leave the light test lit while the PC sleeps. What it costs: on battery, while locked, the display goes off after 30 s, so the away cycle ends after about 20 s. On the charger nothing changes. Measuring steps f to h on the laptop that runs on battery can lift this.
