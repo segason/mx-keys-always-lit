@@ -8,7 +8,9 @@ Notes for Claude Code, and for anyone else who changes this program. Read `READM
 - `src/Backlight.cs`: one keyboard. Feature lookup, the backlight refresh, the light test, the Easy-Switch keys.
 - `src/Keeper.cs`: the engine. Finds keyboards, refreshes or holds the light, pauses and lets go.
 - `src/Program.cs`: the tray program, the settings file, the log, and the Windows events (lock, display, sleep).
+- `src/Animations.cs`: the animations as data, the flash rule, and the rules for when the away animations play. Nothing in it talks to a keyboard.
 - `tests/engine-check.ps1`: drives the real engine against a real keyboard (see Testing).
+- `tests/animation-check.ps1`: the checks that need no keyboard.
 
 ## Building
 
@@ -16,13 +18,13 @@ Notes for Claude Code, and for anyone else who changes this program. Read `READM
 - `build.cmd` first runs `bin\MxKeysAlwaysLit.exe --quit`, which stops every running copy of the program, wherever it was started from. To build without touching a running copy, call the compiler directly:
 
   ```
-  %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /out:bin\MxKeysAlwaysLit.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\Hidpp.cs src\Backlight.cs src\Keeper.cs src\Program.cs
+  %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /out:bin\MxKeysAlwaysLit.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\Hidpp.cs src\Backlight.cs src\Keeper.cs src\Program.cs src\Animations.cs
   ```
 
 - Without Windows, for example in a cloud session, Mono's compiler can check that the code still compiles as C# 5 (on Ubuntu: `apt-get install mono-mcs libmono-system-windows-forms4.0-cil`). This does not replace the build on Windows, and nothing there can reach a keyboard:
 
   ```
-  mcs -langversion:5 -target:winexe -out:/tmp/MxKeysAlwaysLit.exe -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll src/Hidpp.cs src/Backlight.cs src/Keeper.cs src/Program.cs
+  mcs -langversion:5 -target:winexe -out:/tmp/MxKeysAlwaysLit.exe -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll src/Hidpp.cs src/Backlight.cs src/Keeper.cs src/Program.cs src/Animations.cs
   ```
 
 - Only one copy of the program runs at a time. Its settings (`MxKeysAlwaysLit.ini`) and its log (`MxKeysAlwaysLit.log`) sit next to the exe.

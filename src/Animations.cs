@@ -1,0 +1,299 @@
+// The animations as data, the flash rule, and the rules for when the away animations play.
+// Nothing in this file talks to a keyboard: the engine (Keeper.cs) plays these frames through the light test.
+using System;
+using System.Collections.Generic;
+
+namespace MxBacklight
+{
+    // What the light test (0x18A1 function 2) can light, measured 2026-12-09. A frame is three bytes: byte 1
+    // holds the battery light, Caps Lock and the backlight, byte 2 is always 0, byte 3 the Easy-Switch lights.
+    // A 0 bit leaves that light to the keyboard.
+    public static class Lights
+    {
+        public const byte Green = 0x01, Red = 0x02, Orange = 0x03, CapsLock = 0x08, Backlight = 0x10;
+        public const byte Switch1 = 0x01, Switch2 = 0x02, Switch3 = 0x04;
+
+        internal const int FirstBits = Green | Red | CapsLock | Backlight;
+        internal const int ThirdBits = Switch1 | Switch2 | Switch3;
+    }
+
+    public sealed class Frame
+    {
+        public readonly byte First;
+        public readonly byte Third;
+        public readonly int Ms;
+
+        public Frame(byte first, byte third, int ms)
+        {
+            First = first;
+            Third = third;
+            Ms = ms;
+        }
+
+        public byte[] ToBytes() { return new byte[] { First, 0, Third }; }
+
+        public bool HasBacklight { get { return (First & Lights.Backlight) != 0; } }
+
+        // Red without green: the one colour the flash rule limits.
+        internal bool RedAlone { get { return (First & Lights.Orange) == Lights.Red; } }
+
+        public override string ToString()
+        {
+            return First.ToString("x2") + " 00 " + Third.ToString("x2") + ", " + Ms + " ms";
+        }
+    }
+
+    public sealed class Animation
+    {
+        public readonly string Name;
+        public readonly bool Loops;
+        public readonly Frame[] Frames;
+        private readonly int lengthMs;
+
+        public Animation(string name, bool loops, params Frame[] frames)
+        {
+            if (frames == null || frames.Length == 0) throw new ArgumentException("An animation needs at least one frame.");
+            Name = name;
+            Loops = loops;
+            Frames = (Frame[])frames.Clone();
+            int sum = 0;
+            foreach (Frame f in Frames) sum += Math.Max(0, f.Ms);
+            lengthMs = sum;
+        }
+
+        public int LengthMs { get { return lengthMs; } }
+
+        // The index of the frame that shows at this time after the start. A loop wraps; a one-shot gives -1 from
+        // its end on.
+        public int FrameAt(double elapsedMs)
+        {
+            if (double.IsNaN(elapsedMs) || elapsedMs < 0) elapsedMs = 0;
+            if (Loops)
+            {
+                if (lengthMs <= 0) return 0;
+                elapsedMs = elapsedMs % lengthMs;
+            }
+            else if (elapsedMs >= lengthMs)
+            {
+                return -1;
+            }
+            double end = 0;
+            for (int i = 0; i < Frames.Length; i++)
+            {
+                end += Math.Max(0, Frames[i].Ms);
+                if (elapsedMs < end) return i;
+            }
+            return Loops ? Frames.Length - 1 : -1;
+        }
+    }
+
+    public static class AnimationLibrary
+    {
+        // D5: the tables the owner chose in the try-out, 2026-12-11 (docs/superpowers/specs/2026-12-09-animations-findings.md).
+        // Each frame is byte 1, byte 3, milliseconds.
+        public static readonly Animation Pulse = Make("pulse", true,
+            0x11, 0, 1250,
+            0x00, 0, 1250);
+
+        public static readonly Animation Heartbeat = Make("heartbeat", true,
+            0x10, 0, 190,
+            0x00, 0, 310,
+            0x10, 0, 190,
+            0x00, 0, 1560);
+
+        // A light runs from Caps Lock over the three Easy-Switch lights to the battery light and back, each light
+        // staying on one step after the head (the trail).
+        public static readonly Animation Wave = Make("wave", true,
+            0x08, 0x00, 190,
+            0x08, 0x01, 190,
+            0x00, 0x03, 190,
+            0x00, 0x06, 190,
+            0x01, 0x04, 190,
+            0x01, 0x00, 190,
+            0x01, 0x04, 190,
+            0x00, 0x06, 190,
+            0x00, 0x03, 190,
+            0x08, 0x01, 190);
+
+        public static readonly Animation Colors = Make("colors", true,
+            0x11, 0x00, 1250,
+            0x01, 0x01, 310,
+            0x01, 0x02, 310,
+            0x01, 0x04, 625,
+            0x13, 0x00, 1250,
+            0x03, 0x04, 310,
+            0x03, 0x02, 310,
+            0x03, 0x01, 625,
+            0x12, 0x00, 1000,
+            0x03, 0x00, 875);
+
+        // The sweep from left to right, then the backlight on.
+        public static readonly Animation Hello = Make("hello", false,
+            0x08, 0x00, 190,
+            0x08, 0x01, 190,
+            0x00, 0x03, 190,
+            0x00, 0x06, 190,
+            0x01, 0x04, 190,
+            0x11, 0x00, 940);
+
+        // Orange, the sweep from right to left, then dark.
+        public static readonly Animation Goodbye = Make("goodbye", false,
+            0x03, 0x00, 375,
+            0x03, 0x04, 190,
+            0x00, 0x06, 190,
+            0x00, 0x03, 190,
+            0x08, 0x01, 190,
+            0x08, 0x00, 190,
+            0x00, 0x00, 560);
+
+        // The order of the away cycle.
+        public static readonly Animation[] Away = { Pulse, Heartbeat, Wave, Colors };
+
+        // The Easy-Switch light of the computer the keyboard landed on (host 0 to 2) blinks twice, then the
+        // backlight comes on. Any other host lights all three.
+        public static Animation Arrival(int host)
+        {
+            byte s = (host >= 0 && host <= 2) ? (byte)(1 << host) : (byte)(Lights.Switch1 | Lights.Switch2 | Lights.Switch3);
+            return Make("arrival", false,
+                0x00, s, 250,
+                0x00, 0, 250,
+                0x00, s, 250,
+                0x00, 0, 250,
+                0x10, s, 875);
+        }
+
+        // One of the away animations by its name in the settings, any case; null for any other name.
+        public static Animation Find(string name)
+        {
+            if (name == null) return null;
+            string n = name.Trim();
+            foreach (Animation a in Away)
+            {
+                if (string.Equals(a.Name, n, StringComparison.OrdinalIgnoreCase)) return a;
+            }
+            return null;
+        }
+
+        public static Animation[] All()
+        {
+            List<Animation> all = new List<Animation>(Away);
+            all.Add(Hello);
+            all.Add(Goodbye);
+            for (int h = 0; h < 3; h++) all.Add(Arrival(h));
+            return all.ToArray();
+        }
+
+        private static Animation Make(string name, bool loops, params int[] t)
+        {
+            Frame[] frames = new Frame[t.Length / 3];
+            for (int i = 0; i < frames.Length; i++) frames[i] = new Frame((byte)t[3 * i], (byte)t[3 * i + 1], t[3 * i + 2]);
+            return new Animation(name, loops, frames);
+        }
+    }
+
+    // What an animation may do, so that it never flashes hard: the backlight pulses at most twice a second, red
+    // never burns long, and the short animations stay short.
+    public static class FlashRule
+    {
+        public const int MinOnGapMs = 400;
+        public const double MaxPulsesPerSecond = 2.0;
+        public const int MinFrameMs = 100;   // D6
+        public const int MaxRedMs = 1000;
+        public const int MaxShortMs = 2000;
+
+        // Null when every rule holds; otherwise the first rule broken, and where.
+        public static string Broken(Animation a)
+        {
+            if (a == null) return "no animation";
+            Frame[] f = a.Frames;
+            int n = f.Length;
+
+            for (int i = 0; i < n; i++)
+            {
+                if (f[i].Ms < MinFrameMs) return "frame " + (i + 1) + " (" + f[i] + ") is shorter than " + MinFrameMs + " ms";
+                if ((f[i].First & ~Lights.FirstBits) != 0 || (f[i].Third & ~Lights.ThirdBits) != 0)
+                    return "frame " + (i + 1) + " (" + f[i] + ") lights a bit outside the light map";
+            }
+
+            // Backlight switch-ons: a frame with the backlight after one without. A one-shot starts dark; a loop
+            // follows its own last frame.
+            List<int> onAt = new List<int>();
+            List<int> onFrame = new List<int>();
+            int t = 0;
+            for (int i = 0; i < n; i++)
+            {
+                bool before = i > 0 ? f[i - 1].HasBacklight : (a.Loops && f[n - 1].HasBacklight);
+                if (f[i].HasBacklight && !before)
+                {
+                    onAt.Add(t);
+                    onFrame.Add(i);
+                }
+                t += f[i].Ms;
+            }
+            for (int k = 1; k < onAt.Count; k++)
+            {
+                int gap = onAt[k] - onAt[k - 1];
+                if (gap < MinOnGapMs) return "frame " + (onFrame[k] + 1) + " switches the backlight on " + gap + " ms after the last switch-on, under " + MinOnGapMs + " ms";
+            }
+            if (a.Loops && onAt.Count > 0)
+            {
+                int wrapGap = onAt[0] + a.LengthMs - onAt[onAt.Count - 1];
+                if (wrapGap < MinOnGapMs) return "frame " + (onFrame[0] + 1) + " switches the backlight on " + wrapGap + " ms after the last switch-on of the round before, under " + MinOnGapMs + " ms";
+                double perSecond = onAt.Count * 1000.0 / a.LengthMs;
+                if (perSecond > MaxPulsesPerSecond) return "the backlight pulses " + perSecond.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + " times a second, over " + MaxPulsesPerSecond.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            // Red alone, in a row; for a loop across the wrap too.
+            int start = 0;
+            if (a.Loops)
+            {
+                start = -1;
+                for (int i = 0; i < n; i++)
+                {
+                    if (!f[i].RedAlone) { start = (i + 1) % n; break; }
+                }
+                if (start < 0) return "red alone burns without end";
+            }
+            int run = 0;
+            int runFrom = start;
+            for (int k = 0; k < n; k++)
+            {
+                int i = (start + k) % n;
+                if (!f[i].RedAlone) { run = 0; continue; }
+                if (run == 0) runFrom = i;
+                run += f[i].Ms;
+                if (run > MaxRedMs) return "red alone burns " + run + " ms from frame " + (runFrom + 1) + ", over " + MaxRedMs + " ms";
+            }
+
+            if (!a.Loops && a.LengthMs > MaxShortMs) return "the animation lasts " + a.LengthMs + " ms, over " + MaxShortMs + " ms";
+            return null;
+        }
+    }
+
+    // Keeps two backlight switch-ons at least MinOnGapMs apart while playing, whatever the tables and the timing
+    // do. The engine tells it each frame it sent, with the time of the keyboard's answer.
+    public sealed class FlashGuard
+    {
+        private bool lit;
+        private double lastOnMs = double.NaN;
+
+        // When these lights may go out: now, unless they switch the backlight on too soon after the last switch-on.
+        public double EarliestSend(byte[] lights, double nowMs)
+        {
+            if (!IsOn(lights) || lit || double.IsNaN(lastOnMs)) return nowMs;
+            return Math.Max(nowMs, lastOnMs + FlashRule.MinOnGapMs);
+        }
+
+        public void Sent(byte[] lights, double nowMs)
+        {
+            bool on = IsOn(lights);
+            if (on && !lit) lastOnMs = nowMs;
+            lit = on;
+        }
+
+        private static bool IsOn(byte[] lights)
+        {
+            return lights != null && lights.Length > 0 && (lights[0] & Lights.Backlight) != 0;
+        }
+    }
+}

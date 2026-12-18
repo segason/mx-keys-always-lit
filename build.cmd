@@ -11,7 +11,7 @@ if not exist "%CSC%" (
 rem A running copy would keep the old file locked.
 if exist "bin\MxKeysAlwaysLit.exe" "bin\MxKeysAlwaysLit.exe" --quit
 if not exist bin mkdir bin
-"%CSC%" /nologo /target:winexe /optimize+ /out:"bin\MxKeysAlwaysLit.exe" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\Hidpp.cs src\Backlight.cs src\Keeper.cs src\Program.cs
+"%CSC%" /nologo /target:winexe /optimize+ /out:"bin\MxKeysAlwaysLit.exe" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\Hidpp.cs src\Backlight.cs src\Keeper.cs src\Program.cs src\Animations.cs
 if errorlevel 1 (
   echo The build failed.
   exit /b 1

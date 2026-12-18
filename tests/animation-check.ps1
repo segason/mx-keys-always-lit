@@ -1,0 +1,91 @@
+# Checks for MX Keys Always Lit that need no keyboard: the animations as data, the flash rule and the rules
+# for when the away animations play. Loads the engine from bin\MxKeysAlwaysLit.exe (build it first) and
+# takes a few seconds. It may run while the program runs, and while the PC is in use.
+#
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\animation-check.ps1
+#
+# The log goes to bin\, and its last line reads "RESULT: <n> checks, <n> failed".
+param([string]$Exe = '', [string]$Out = '')
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$binDir = Join-Path (Split-Path -Parent $here) 'bin'
+if (-not $Exe) { $Exe = Join-Path $binDir 'MxKeysAlwaysLit.exe' }
+if (-not (Test-Path -LiteralPath $binDir)) { [void](New-Item -ItemType Directory -Path $binDir) }
+if (-not $Out) { $Out = Join-Path $binDir 'animation-check-log.txt' }
+
+if (-not (Test-Path -LiteralPath $Exe)) {
+    Set-Content -LiteralPath $Out -Value ("animation check not started: $Exe was not found. Build it first.") -Encoding UTF8
+    exit 2
+}
+# A copy is loaded, so that the exe itself stays free for the next build.
+$copyDir = Join-Path $binDir 'animation-check-copy'
+if (-not (Test-Path $copyDir)) { [void](New-Item -ItemType Directory -Path $copyDir) }
+$copy = Join-Path $copyDir 'MxKeysAlwaysLit.exe'
+Copy-Item -LiteralPath $Exe -Destination $copy -Force
+[void][Reflection.Assembly]::LoadFrom($copy)
+Set-Content -LiteralPath $Out -Value ("animation check, " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ", " + (Get-Item $Exe).VersionInfo.FileVersion) -Encoding UTF8
+$script:Fails = 0
+$script:Checks = 0
+function Note([string]$m) {
+    $line = (Get-Date -Format 'HH:mm:ss.fff ') + $m
+    Add-Content -LiteralPath $Out -Value $line -Encoding UTF8
+    Write-Output $line
+}
+function Check([string]$what, [string]$got, [string]$want) {
+    $script:Checks++
+    if ($got -eq $want) { Note ("PASS  $what = $got") }
+    else { $script:Fails++; Note ("FAIL  $what = $got, wanted $want") }
+}
+function Hex($bytes, [int]$n) {
+    if ($null -eq $bytes) { return 'none' }
+    return (($bytes | Select-Object -First $n | ForEach-Object { $_.ToString('x2') }) -join ' ')
+}
+
+try {
+    # ---- the built-in animations
+    $lib = [MxBacklight.AnimationLibrary]
+    foreach ($a in $lib::All()) { Check "library, $($a.Name) keeps the flash rule" ([string][MxBacklight.FlashRule]::Broken($a)) '' }
+    Check 'library, cycle order' (($lib::Away | ForEach-Object { $_.Name }) -join ',') 'pulse,heartbeat,wave,colors'
+    Check 'library, find is case-blind' ($lib::Find('WAVE').Name) 'wave'
+    Check 'library, unknown name' ([string]($null -eq $lib::Find('rainbow'))) 'True'
+    Check 'library, short ones are short' ([string]@(@($lib::Hello, $lib::Goodbye, $lib::Arrival(1)) | Where-Object { $_.Loops -or $_.LengthMs -gt 2000 }).Count) '0'
+    Check 'library, arrival on computer 2 blinks its light' ([string](@($lib::Arrival(1).Frames | Where-Object { ($_.Third -band 0x02) -ne 0 }).Count -ge 2)) 'True'
+
+    # ---- the flash rule
+    function F([int]$first, [int]$third, [int]$ms) { [MxBacklight.Frame]::new([byte]$first, [byte]$third, $ms) }
+    function A([bool]$loops, [object[]]$frames) { [MxBacklight.Animation]::new('test', $loops, [MxBacklight.Frame[]]$frames) }
+    function Breaks($anim) { [string]($null -ne [MxBacklight.FlashRule]::Broken($anim)) }
+    Check 'rule, switch-ons 200 ms apart' (Breaks (A $false @((F 0x10 0 100), (F 0 0 100), (F 0x10 0 100)))) 'True'
+    Check 'rule, 2.5 pulses a second' (Breaks (A $true @((F 0x10 0 200), (F 0 0 200)))) 'True'
+    Check 'rule, 2 pulses a second' (Breaks (A $true @((F 0x10 0 250), (F 0 0 250)))) 'False'
+    Check 'rule, the wrap counts' (Breaks (A $true @((F 0x10 0 100), (F 0 0 1000), (F 0x10 0 100), (F 0 0 100)))) 'True'
+    Check 'rule, no wrap in a one-shot' (Breaks (A $false @((F 0x10 0 100), (F 0 0 1000), (F 0x10 0 100), (F 0 0 100)))) 'False'
+    Check 'rule, red 1200 ms' (Breaks (A $false @((F 0x02 0 1200)))) 'True'
+    Check 'rule, orange 1200 ms' (Breaks (A $false @((F 0x03 0 1200)))) 'False'
+    Check 'rule, 50 ms frame' (Breaks (A $false @((F 0x08 0 50)))) 'True'
+    Check 'rule, a bit outside the light map' (Breaks (A $false @((F 0x04 0 100)))) 'True'
+
+    # ---- which frame shows when
+    $a = A $true @((F 0x10 0 100), (F 0 0 300))
+    Check 'frames, a loop wraps' ("$($a.FrameAt(0)),$($a.FrameAt(99)),$($a.FrameAt(100)),$($a.FrameAt(450))") '0,0,1,0'
+    $o = A $false @((F 0x10 0 100), (F 0 0 300))
+    Check 'frames, a one-shot ends' ("$($o.FrameAt(399)),$($o.FrameAt(400))") '1,-1'
+
+    # ---- the guard that keeps switch-ons apart while playing
+    $g = New-Object MxBacklight.FlashGuard
+    $on = [byte[]](0x10, 0, 0); $off = [byte[]](0x01, 0, 0)
+    Check 'guard, first switch-on at once' ([string]$g.EarliestSend($on, 1000)) '1000'
+    $g.Sent($on, 1000); $g.Sent($off, 1100)
+    Check 'guard, next switch-on waits' ([string]$g.EarliestSend($on, 1200)) '1400'
+    Check 'guard, a frame without backlight never waits' ([string]$g.EarliestSend($off, 1200)) '1200'
+    $g.Sent($on, 1400)
+    Check 'guard, staying on never waits' ([string]$g.EarliestSend($on, 1450)) '1450'
+}
+catch {
+    $script:Fails++
+    Note ("ERROR " + $_.Exception.Message + " (line " + $_.InvocationInfo.ScriptLineNumber + ")")
+}
+
+Note ("RESULT: $($script:Checks) checks, $($script:Fails) failed")
+if ($script:Fails -gt 0) { exit 1 }
+exit 0
