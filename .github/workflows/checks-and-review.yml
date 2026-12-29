@@ -1,0 +1,46 @@
+# Builds and checks every change on Windows. Then Claude reviews the owner's pull requests and pushes one
+# commit that fixes what is clearly broken.
+# The design: docs/superpowers/specs/2026-12-29-auto-review-and-fix-design.md
+name: Checks and review
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# A newer push stops the run of the one before it. Claude's own push counts separately, so that it does not
+# stop the review that it comes from.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event.sender.type }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Windows build and checks
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The pushed commit itself, not GitHub's merge of it into main: the review is about this one.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          New-Item -ItemType Directory logs | Out-Null
+          cmd /c build.cmd 2>&1 | Tee-Object logs\build.txt
+
+      - name: Checks that need no keyboard
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\animation-check.ps1 2>&1 | Tee-Object logs\checks.txt
+
+      - name: Keep the output for the review
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-logs
+          path: logs
