@@ -133,6 +133,15 @@ namespace MxBacklight
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool WriteFile(SafeFileHandle h, IntPtr buffer, int count, out int done, IntPtr overlapped);
 
+        public const uint IOCTL_HID_SET_OUTPUT_REPORT = 0x000B0195;     // hidclass.h
+
+        // With the plain handle, for calls that may still run while the link is closed (HidppLink.SetOutputReport).
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool DeviceIoControl(IntPtr h, uint code, IntPtr input, int inputLen, IntPtr output, int outputLen, out int done, IntPtr overlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetOverlappedResult(IntPtr h, IntPtr overlapped, out int done, bool wait);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool GetOverlappedResult(SafeFileHandle h, IntPtr overlapped, out int done, bool wait);
 
@@ -318,6 +327,7 @@ namespace MxBacklight
                 link.UsagePage = info.UsagePage;
             }
             if (link.chans.Count == 0) return null;
+            if (link.CanHandOver) WarmUp();
             foreach (Chan c in link.chans)
             {
                 c.Reader = new Thread(link.ReadLoop);
@@ -376,7 +386,6 @@ namespace MxBacklight
                     while (queue.Count > 4096) queue.Dequeue();
                     Monitor.PulseAll(queue);
                 }
-                if (AnswersLetGo(r.Data)) LetGoHeard.Set();
                 // Software id 0: the device speaks by itself (a key it was told to send here, its battery).
                 Action notified = Notified;
                 if (notified != null && n >= 4 && (r.Data[0] == 0x10 || r.Data[0] == 0x11) && (r.Data[3] & 0x0F) == 0)
@@ -392,52 +401,172 @@ namespace MxBacklight
         /// </summary>
         public volatile Action Notified;
 
-        /// <summary>The software id of commands whose answers nobody waits for one by one (BacklightTarget.LetGoNow).</summary>
-        public const int LetGoId = 0x5;
+        // ---- a series that has to arrive ----------------------------------------------------
+        //
+        // Of the commands that reach the keyboard in one radio slot only the last one counts: of seven written at once
+        // it answered the third, the sixth and the seventh (measured on an MX Keys over Bluetooth on 2026-12-29).
+        // WriteFile does not wait for the keyboard, so a quick series loses most of its commands. With
+        // IOCTL_HID_SET_OUTPUT_REPORT the keyboard confirms each report before Windows sends the next one: seven of
+        // seven arrived, in order, ten times out of ten. But such a call comes back only once the keyboard has
+        // confirmed, and its radio may nap for up to 0.9 s first. So each report of a series gets a thread of its own:
+        // the calls then all wait in the driver, which goes on delivering them also while Windows stops this program.
 
-        /// <summary>Set by the reading thread when an answer to a command sent under LetGoId arrives.</summary>
-        public readonly ManualResetEvent LetGoHeard = new ManualResetEvent(false);
-
-        // Whether a report answers a command sent under LetGoId; an error names the command one byte later.
-        private static bool AnswersLetGo(byte[] b)
+        private sealed class Series
         {
-            if (b.Length < 5 || (b[0] != 0x10 && b[0] != 0x11)) return false;
-            return ((b[2] == 0xFF || b[2] == 0x8F ? b[4] : b[3]) & 0x0F) == LetGoId;
+            public int Left;
+            public readonly ManualResetEvent Done = new ManualResetEvent(false);
         }
 
-        /// <summary>Writes one raw report (first byte = report id). Returns 0, or a Win32 error code.</summary>
+        private const int SeriesMs = 2500;      // the longest wait for a series: after that the keyboard is out of reach
+        private volatile Series series;         // handed over last, or null. Set under the channel's WriteLock.
+
+        /// <summary>Whether HandOver can be used: over Bluetooth, where it was measured.</summary>
+        public bool CanHandOver { get { return UsagePage == 0xFF43 && longChan != null && shortChan == null; } }
+
+        /// <summary>
+        /// Hands these reports over, to be delivered in this order, and comes back after 1 to 2 ms for each, without
+        /// waiting for the keyboard. Whatever is written afterwards waits until the keyboard has them all: in the same
+        /// radio slot it could push one of them out. Returns how many were handed over.
+        /// </summary>
+        public int HandOver(byte[][] reports)
+        {
+            if (!CanHandOver || broken || closing || reports.Length == 0) return 0;
+            Chan c = longChan;
+            Series s = new Series();
+            s.Left = reports.Length;
+            lock (c.WriteLock)      // never in the middle of a Write
+            {
+                if (closing) return 0;
+                series = s;
+            }
+            foreach (byte[] report in reports)
+            {
+                byte[] full = new byte[c.Info.OutLen];
+                Buffer.BlockCopy(report, 0, full, 0, Math.Min(report.Length, full.Length));
+                ManualResetEvent ready = new ManualResetEvent(false);
+                Thread t = new Thread(delegate()
+                {
+                    try { SetOutputReport(c.Handle, full, ready); }
+                    catch { }       // the link is being closed
+                    ready.Set();
+                    if (Interlocked.Decrement(ref s.Left) == 0) s.Done.Set();
+                });
+                t.IsBackground = true;
+                t.Name = "hidpp-hand-over";
+                t.Start();
+                ready.WaitOne(100);
+                // One more millisecond for the call to reach the driver: the reports have to keep their order.
+                double until = NowMs + 1;
+                while (NowMs < until) Thread.Sleep(0);
+            }
+            return reports.Length;
+        }
+
+        /// <summary>Waits until the keyboard has the series handed over last, or its time is up.</summary>
+        public void AwaitHandedOver()
+        {
+            Series s = series;
+            if (s == null || s.Done.WaitOne(SeriesMs)) return;
+            lock (longChan.WriteLock)       // the keyboard is out of reach: nobody waits for this series again
+            {
+                if (series == s) series = null;
+            }
+        }
+
+        // Sends one report the confirmed way and waits until the keyboard has it. Sets ready right before the call.
+        // Returns 0, or a Win32 error code.
+        private static int SetOutputReport(SafeFileHandle handle, byte[] report, ManualResetEvent ready)
+        {
+            IntPtr buf = Marshal.AllocHGlobal(report.Length);
+            IntPtr ov = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeOverlapped)));
+            ManualResetEvent done = new ManualResetEvent(false);
+            bool held = false;
+            try
+            {
+                // Keeps the handle open until Windows is done with the buffers, also when the link is closed meanwhile.
+                handle.DangerousAddRef(ref held);
+                IntPtr h = handle.DangerousGetHandle();
+                Marshal.Copy(report, 0, buf, report.Length);
+                PrepareOverlapped(ov, done);
+                ready.Set();
+                int n;
+                if (Native.DeviceIoControl(h, Native.IOCTL_HID_SET_OUTPUT_REPORT, buf, report.Length, IntPtr.Zero, 0, out n, ov)) return 0;
+                int err = Marshal.GetLastWin32Error();
+                if (err != Native.ERROR_IO_PENDING) return err;
+                return Native.GetOverlappedResult(h, ov, out n, true) ? 0 : Marshal.GetLastWin32Error();
+            }
+            finally
+            {
+                if (held) handle.DangerousRelease();
+                Marshal.FreeHGlobal(buf);
+                Marshal.FreeHGlobal(ov);
+                done.Dispose();
+            }
+        }
+
+        // .NET compiles a function at its first call, which takes longer than the millisecond between two reports of a
+        // series, and could turn their order around. So SetOutputReport is called once in advance, with no device.
+        private static bool warm;
+        private static void WarmUp()
+        {
+            if (warm) return;
+            warm = true;
+            using (SafeFileHandle none = new SafeFileHandle(IntPtr.Zero, false))
+            using (ManualResetEvent ready = new ManualResetEvent(false))
+            {
+                SetOutputReport(none, new byte[1], ready);
+            }
+        }
+
+        /// <summary>
+        /// Writes one raw report (first byte = report id), after a series handed over before it. Returns 0, or a Win32
+        /// error code.
+        /// </summary>
         public int Write(byte[] report, int timeoutMs)
         {
             Chan c = report[0] == 0x10 ? shortChan : longChan;
             if (c == null || broken || closing) return Native.ERROR_NOT_SUPPORTED;
-            lock (c.WriteLock)
+            while (true)
             {
-                if (closing) return Native.ERROR_NOT_SUPPORTED;     // Dispose frees the buffers under this lock
-                int len = c.Info.OutLen;
-                byte[] buf = new byte[len];
-                Buffer.BlockCopy(report, 0, buf, 0, Math.Min(report.Length, len));
-                Marshal.Copy(buf, 0, c.WriteBuf, len);
-                c.WriteEvent.Reset();
-                PrepareOverlapped(c.WriteOv, c.WriteEvent);
-                int n;
-                if (Native.WriteFile(c.Handle, c.WriteBuf, len, out n, c.WriteOv)) return 0;
-                int err = Marshal.GetLastWin32Error();
-                if (err != Native.ERROR_IO_PENDING) { lastWin32Error = err; return err; }
-                if (!c.WriteEvent.WaitOne(timeoutMs))
+                Series before = series;
+                if (before != null) before.Done.WaitOne(SeriesMs);
+                lock (c.WriteLock)
                 {
-                    Native.CancelIoEx(c.Handle, c.WriteOv);
-                    Native.GetOverlappedResult(c.Handle, c.WriteOv, out n, true);
-                    lastWin32Error = Native.ERROR_TIMEOUT;
-                    return Native.ERROR_TIMEOUT;
+                    if (closing) return Native.ERROR_NOT_SUPPORTED;     // Dispose frees the buffers under this lock
+                    if (series != before) continue;                     // another one was handed over meanwhile
+                    series = null;
+                    return WriteNow(c, report, timeoutMs);
                 }
-                if (!Native.GetOverlappedResult(c.Handle, c.WriteOv, out n, false))
-                {
-                    err = Marshal.GetLastWin32Error();
-                    lastWin32Error = err;
-                    return err;
-                }
-                return 0;
             }
+        }
+
+        // Under the channel's WriteLock.
+        private int WriteNow(Chan c, byte[] report, int timeoutMs)
+        {
+            int len = c.Info.OutLen;
+            byte[] buf = new byte[len];
+            Buffer.BlockCopy(report, 0, buf, 0, Math.Min(report.Length, len));
+            Marshal.Copy(buf, 0, c.WriteBuf, len);
+            c.WriteEvent.Reset();
+            PrepareOverlapped(c.WriteOv, c.WriteEvent);
+            int n;
+            if (Native.WriteFile(c.Handle, c.WriteBuf, len, out n, c.WriteOv)) return 0;
+            int err = Marshal.GetLastWin32Error();
+            if (err != Native.ERROR_IO_PENDING) { lastWin32Error = err; return err; }
+            if (!c.WriteEvent.WaitOne(timeoutMs))
+            {
+                Native.CancelIoEx(c.Handle, c.WriteOv);
+                Native.GetOverlappedResult(c.Handle, c.WriteOv, out n, true);
+                lastWin32Error = Native.ERROR_TIMEOUT;
+                return Native.ERROR_TIMEOUT;
+            }
+            if (!Native.GetOverlappedResult(c.Handle, c.WriteOv, out n, false))
+            {
+                err = Marshal.GetLastWin32Error();
+                lastWin32Error = err;
+                return err;
+            }
+            return 0;
         }
 
         /// <summary>Builds a HID++ 2.0 request. Uses a short report when it fits and the link has one.</summary>
@@ -519,12 +648,18 @@ namespace MxBacklight
         /// <summary>Sends a request and waits for its reply.</summary>
         public byte[] Request(int device, int featureIndex, int function, byte[] args, int timeoutMs, out int error)
         {
-            if (Send(device, featureIndex, function, args, softwareId, timeoutMs) != 0)
+            return Request(device, featureIndex, function, args, softwareId, timeoutMs, out error);
+        }
+
+        /// <summary>The same under another software id than the link's.</summary>
+        public byte[] Request(int device, int featureIndex, int function, byte[] args, int swId, int timeoutMs, out int error)
+        {
+            if (Send(device, featureIndex, function, args, swId, timeoutMs) != 0)
             {
                 error = ErrWrite;
                 return null;
             }
-            return Receive(device, featureIndex, function, softwareId, timeoutMs, out error);
+            return Receive(device, featureIndex, function, swId, timeoutMs, out error);
         }
 
         /// <summary>Keeps a report for TakeOthers().</summary>
@@ -568,6 +703,7 @@ namespace MxBacklight
         {
             if (closing) return;
             closing = true;
+            if (!broken) AwaitHandedOver();     // closing would call back what is still on its way
             foreach (Chan c in chans)
             {
                 try { Native.CancelIoEx(c.Handle, IntPtr.Zero); } catch { }

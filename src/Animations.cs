@@ -389,7 +389,7 @@ namespace MxBacklight
                 else if (f.LastInputTick != awayStartTick) Become(Show.Normal, "input on this PC");
                 else if (show == Show.Away && f.SleepSoon) Become(Show.Dark, "Windows is about to sleep");
                 // At a sleep a PC with modern standby stops the program within half a second: no time for a goodbye.
-                else if (show == Show.Away && f.DisplayOff && f.StandbyAtDisplayOff) Become(Show.Dark, "the display is off, and the PC sleeps with it");
+                else if (show == Show.Away && f.DisplayOff && f.StandbyAtDisplayOff) Become(Show.Dark, "the display is off, maybe for a sleep");
                 else if (show == Show.Away && f.DisplaySoon)
                 {
                     Become(Show.Dark, "the display goes off soon");

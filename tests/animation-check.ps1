@@ -181,7 +181,7 @@ try {
     # A PC with modern standby: its display going off may be the start of a sleep, and Windows then stops the program
     # within half a second. So no away animations with the display off, and no goodbye when it goes off.
     $x = New-Rules @{}; $x.f.StandbyAtDisplayOff = $true; [void](Step $x @{ Locked = $true } 100)
-    Check 'rules, standby PC, display off ends away at once' (Step $x @{ DisplayOff = $true } 100) 'Dark (the display is off, and the PC sleeps with it)'
+    Check 'rules, standby PC, display off ends away at once' (Step $x @{ DisplayOff = $true } 100) 'Dark (the display is off, maybe for a sleep)'
     Check 'rules, standby PC, dark ends when the display comes on' (Step $x @{ DisplayOff = $false } 100) 'Normal (the display is on again)'
     $x = New-Rules @{}; $x.f.StandbyAtDisplayOff = $true
     Check 'rules, standby PC, no away at a lock with the display off' (Step $x @{ Locked = $true; DisplayOff = $true } 100) 'Normal'

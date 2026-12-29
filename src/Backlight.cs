@@ -81,11 +81,12 @@ namespace MxBacklight
         {
             version = 0;
             error = HidppLink.ErrTimeout;
+            int zeros = 0;
             for (int round = 0; round < 3; round++)
             {
                 if (round > 0) Thread.Sleep(timeoutMs);     // lets a late answer arrive, to be put aside
                 link.StashPending();
-                int index = AskRoot(link, device, feature, timeoutMs, tries, out version, out error);
+                int index = AskRoot(link, device, feature, link.SoftwareId, timeoutMs, tries, out version, out error);
                 if (index < 0) return -1;
                 if (featureSet < 0)
                 {
@@ -97,26 +98,25 @@ namespace MxBacklight
                 {
                     // "Not there" cannot be confirmed through FeatureSet, and a late answer about a missing
                     // feature says 0 too. So it counts once Root has said it twice.
-                    if (round == 0) continue;
+                    if (++zeros < 2) continue;
                     return 0;
                 }
                 int atVersion;
                 int at = FeatureAt(link, device, featureSet, index, timeoutMs, out atVersion);
                 if (at == feature) { version = atVersion; return index; }
-                if (at == FeatureSetRefused) return index;
             }
             version = 0;
             error = HidppLink.ErrTimeout;
             return -1;
         }
 
-        private static int AskRoot(HidppLink link, int device, int feature, int timeoutMs, int tries, out int version, out int error)
+        private static int AskRoot(HidppLink link, int device, int feature, int swId, int timeoutMs, int tries, out int version, out int error)
         {
             version = 0;
             error = HidppLink.ErrTimeout;
             for (int i = 0; i < tries; i++)
             {
-                byte[] r = link.Request(device, 0x00, 0, new byte[] { (byte)(feature >> 8), (byte)feature, 0 }, timeoutMs, out error);
+                byte[] r = link.Request(device, 0x00, 0, new byte[] { (byte)(feature >> 8), (byte)feature, 0 }, swId, timeoutMs, out error);
                 if (r != null && r.Length >= 3) { version = r[2]; error = 0; return r[0]; }
                 if (error != HidppLink.ErrTimeout) return -1;   // HID++ error: not a HID++ 2.0 device, or nothing in this slot
             }
@@ -125,11 +125,15 @@ namespace MxBacklight
 
         private const int FeatureSetFeature = 0x0001;
         private const int FeatureSetRefused = -2;
+        private const int FeatureSetAskId = 0x6;        // software id of the question where FeatureSet is, and of no other
 
         // FeatureSet sits at index 1. That index is used only once Root has said so and FeatureSet itself,
         // asked what is at index 1, has named itself: no command goes to an index that could hold another
-        // feature. One other answer from Root may be a late one, so FeatureSet counts as missing only after
-        // the same other answer three times. 1 = confirmed, 0 = cannot be used, -1 = not clear yet.
+        // feature. Without FeatureSet no index can be confirmed, so it must not count as missing because of answers
+        // to other questions: Root is asked under a software id of its own, and FeatureSet counts as missing only
+        // after the same other answer three times. (Under the engine's usual id, foreign answers of only two kinds
+        // were three times the same soon enough: the check with late answers on purpose, 2026-12-29.)
+        // 1 = confirmed, 0 = cannot be used, -1 = not clear yet.
         private static int FindFeatureSet(HidppLink link, int device, int timeoutMs)
         {
             int last = int.MinValue;
@@ -139,7 +143,7 @@ namespace MxBacklight
                 if (i > 0) Thread.Sleep(timeoutMs);
                 link.StashPending();
                 int version, error;
-                int index = AskRoot(link, device, FeatureSetFeature, timeoutMs, 2, out version, out error);
+                int index = AskRoot(link, device, FeatureSetFeature, FeatureSetAskId, timeoutMs, 2, out version, out error);
                 if (index < 0) return -1;
                 if (index == 1)
                 {
@@ -167,7 +171,7 @@ namespace MxBacklight
                 if (r != null && r.Length >= 2) { version = r.Length >= 4 ? r[3] : 0; return (r[0] << 8) | r[1]; }
                 if (error != HidppLink.ErrTimeout) break;
             }
-            return error == HidppLink.ErrTimeout || error == HidppLink.ErrWrite ? -1 : FeatureSetRefused;
+            return error == HidppLink.ErrTimeout || error == HidppLink.ErrWrite || error == Busy ? -1 : FeatureSetRefused;
         }
 
         /// <summary>Returns the keyboard at this device index if it has a backlight, else null.</summary>
@@ -242,13 +246,15 @@ namespace MxBacklight
             return sb.ToString();
         }
 
-        // One question, asked a second time when it got no answer. After a second time, the answer to the
-        // first may still come: it is waited for and put aside, so that the next question cannot take it.
+        // One question, asked up to four times while it gets no answer: another program's command in the same
+        // radio slot pushes it out, and without an answer the keyboard would have no name. After a second time,
+        // the answer to the first may still come: it is waited for and put aside, so that the next question
+        // cannot take it.
         private static byte[] AskSettled(HidppLink link, int device, int feature, int function, byte[] args, int timeoutMs, out int error)
         {
             error = HidppLink.ErrTimeout;
             link.StashPending();
-            for (int i = 0; i < 2; i++)
+            for (int i = 0; i < 4; i++)
             {
                 byte[] r = link.Request(device, feature, function, args, timeoutMs, out error);
                 if (r != null)
@@ -275,14 +281,21 @@ namespace MxBacklight
         // tried again. An error code from the keyboard is tried again only when retryErrors says so.
         private byte[] CallFeature(int index, int function, byte[] args, int timeoutMs, int tries, bool retryErrors, out int error)
         {
+            return CallFeature(index, function, args, timeoutMs, tries, retryErrors, TakesTheLight(index, function, args), out error);
+        }
+
+        // takes: the command takes the light or the keys from the keyboard, so it does not go out after LetGoNow.
+        private byte[] CallFeature(int index, int function, byte[] args, int timeoutMs, int tries, bool retryErrors, bool takes, out int error)
+        {
             error = HidppLink.ErrTimeout;
             for (int i = 0; i < tries; i++)
             {
                 byte[] r = null;
-                if (!TakesTheLight(index, function, args)) r = Link.Request(Device, index, function, args, timeoutMs, out error);
+                if (!takes) r = Link.Request(Device, index, function, args, timeoutMs, out error);
                 else
                 {
                     int written;
+                    Link.AwaitHandedOver();     // here, so that nobody waits for it inside the lock
                     lock (takeLock)     // with LetGoNow: no such command goes out after its commands
                     {
                         if (letGo) return null;
@@ -441,7 +454,14 @@ namespace MxBacklight
 
         private bool SwitchHidden(bool on, out int error)
         {
-            byte[] r = CallFeature(hiddenIndex, 1, new byte[] { (byte)(on ? 1 : 0) }, 700, 3, false, out error);
+            return SwitchHidden(on, false, out error);
+        }
+
+        // toShow: a light or a frame is to follow. After LetGoNow the hidden features stay off then, also for a dark
+        // frame, which itself takes nothing. A release is never held back: it needs them on to reach the test.
+        private bool SwitchHidden(bool on, bool toShow, out int error)
+        {
+            byte[] r = CallFeature(hiddenIndex, 1, new byte[] { (byte)(on ? 1 : 0) }, 700, 3, false, toShow, out error);
             if (r == null) return false;
             hiddenOn = on;
             return true;
@@ -476,15 +496,15 @@ namespace MxBacklight
             Rearmed = false;
             if (hiddenIndex <= 0 || lightTestIndex <= 0) return false;
             byte[] frame = Masked(lights);
-            if (!hiddenOn && !SwitchHidden(true, out error)) return false;
+            if (!hiddenOn && !SwitchHidden(true, true, out error)) return false;
             byte[] r = CallFeature(lightTestIndex, 2, frame, waitMs, 2, false, out error);
             if (r == null && error == NotAllowed)
             {
                 // The keyboard has forgotten the switch, as it does when it is switched off and on,
-                // or when it comes back from another computer.
+                // or when it comes back from another computer. Or LetGoNow has just switched it off.
                 hiddenOn = false;
                 Rearmed = true;
-                if (!SwitchHidden(true, out error)) return false;
+                if (!SwitchHidden(true, true, out error)) return false;
                 r = CallFeature(lightTestIndex, 2, frame, waitMs, 2, false, out error);
             }
             if (r == null) return false;
@@ -648,47 +668,61 @@ namespace MxBacklight
         //
         // When a PC with modern standby goes to sleep, Windows stops this program within about half a second of
         // the display going off (measured on 2026-12-29). Handing the light back takes a dozen questions, and the
-        // keyboard's radio naps for 0.3 to 0.9 s before it hears the first: the light stayed on through the sleep.
-        // Writing a command takes 2 to 20 ms, and Windows delivers it also while the program is stopped. Of a quick
-        // burst of seven commands the keyboard answered three, once four, and one or two of the engine may be waiting
-        // already: so at most three are sent, and the one that puts the light out goes first. The keys and every
-        // confirmation are left to the release that follows, right away or after the wake.
+        // keyboard's radio naps for up to 0.9 s before it hears the first: the light stayed on through the sleep.
+        // So everything is given back in one series of commands, which Windows delivers also while the program is
+        // stopped (HidppLink.HandOver). The two that put the light out go first, and then once more, because the
+        // first two of a series once got no answer. The release that follows, right away or after the wake, confirms.
+
+        private const int LetGoId = 0x5;        // software id of these commands: nobody waits for their answers
 
         private readonly object takeLock = new object();
         private volatile bool letGo;
         private volatile bool ownLightSentOn;   // LetGoNow sent the own backlight on, and no release has seen it yet
-        private volatile bool letGoSent;        // LetGoNow sent something, and nobody has waited for an answer yet
-        private volatile int letGoTick;         // Environment.TickCount then
         private volatile byte[] configSeen;     // what the keyboard reported when its own backlight was last to go off
 
         /// <summary>LetGoNow was called: no command that takes the light goes out until TakeAgain.</summary>
         public bool LetGo { get { return letGo; } }
 
         /// <summary>
-        /// Lets go of the light without waiting for an answer: the light test ended, the own backlight on, the hidden
-        /// features off. For the moment the PC goes to sleep; may be called from any thread. Until TakeAgain nothing
-        /// that takes the light goes out, not even the second try of a command under way, or the next step of a hold
-        /// that is just starting. What was switched still counts as switched, so the usual release has to follow.
-        /// Returns the number of commands sent.
+        /// Gives everything back without waiting for an answer: the light test ended, the own backlight on, the hidden
+        /// features off, the Easy-Switch keys with the keyboard. For the moment the PC goes to sleep; may be called from
+        /// any thread. With onlyLight just the two commands that put the light out, for when there is time for a release
+        /// before the sleep. Until TakeAgain nothing that takes the light or the keys goes out, not even the second try
+        /// of a command under way, or the next step of a hold that is just starting. What was switched still counts as
+        /// switched, so the usual release has to follow. Returns the number of commands sent.
         /// </summary>
-        public int LetGoNow()
+        public int LetGoNow(bool onlyLight)
         {
             lock (takeLock) { letGo = true; }
             bool test = LightTestArmed && hiddenIndex > 0 && lightTestIndex > 0;
             byte[] config = configSeen;
             bool own = OwnLightOff && config != null;
-            if (!test && !own) return 0;
-            Link.LetGoHeard.Reset();
-            letGoTick = Environment.TickCount;
-            letGoSent = true;
-            int sent = 0;
-            if (test && Link.Send(Device, lightTestIndex, 2, new byte[] { 0, 0, 0 }, HidppLink.LetGoId, 250) == 0) sent++;
-            if (own)
+            int[] keys = SwitchKeysDiverted && reprogIndex > 0 ? switchKeys : null;
+            System.Collections.Generic.List<byte[]> series = new System.Collections.Generic.List<byte[]>();
+            // Through a receiver or a cable nobody has measured which commands of a quick series arrive. There only the
+            // two that put the light out are sent, and either of them is enough for that; the rest is up to the release.
+            bool all = !onlyLight && Link.CanHandOver;
+            for (int i = 0; i < (all ? 2 : 1); i++)
             {
-                ownLightSentOn = true;
-                if (Link.Send(Device, Index, 1, BuildSet(config, true, 0xFF), HidppLink.LetGoId, 250) == 0) sent++;
+                if (test) series.Add(Link.BuildRequest(Device, lightTestIndex, 2, new byte[] { 0, 0, 0 }, LetGoId));
+                if (own) series.Add(Link.BuildRequest(Device, Index, 1, BuildSet(config, true, 0xFF), LetGoId));
             }
-            if (test && Link.Send(Device, hiddenIndex, 1, new byte[] { 0 }, HidppLink.LetGoId, 250) == 0) sent++;
+            if (test && all) series.Add(Link.BuildRequest(Device, hiddenIndex, 1, new byte[] { 0 }, LetGoId));
+            if (keys != null && all)
+            {
+                foreach (int cid in keys)
+                {
+                    series.Add(Link.BuildRequest(Device, reprogIndex, 3, new byte[] { (byte)(cid >> 8), (byte)cid, DivertOff, 0, 0 }, LetGoId));
+                }
+            }
+            if (series.Count == 0) return 0;
+            if (own) ownLightSentOn = true;
+            if (Link.CanHandOver) return Link.HandOver(series.ToArray());
+            int sent = 0;
+            foreach (byte[] report in series)
+            {
+                if (Link.Write(report, 250) == 0) sent++;
+            }
             return sent;
         }
 
@@ -696,18 +730,6 @@ namespace MxBacklight
         public void TakeAgain()
         {
             letGo = false;
-        }
-
-        /// <summary>
-        /// Before a release: waits for the keyboard's first answer to LetGoNow, up to waitMs after it was called, so that
-        /// the questions of the release do not crowd out its commands. Returns at once when there is nothing to wait for.
-        /// </summary>
-        public void AwaitLetGo(int waitMs)
-        {
-            if (!letGoSent) return;
-            letGoSent = false;
-            int left = waitMs - unchecked(Environment.TickCount - letGoTick);
-            if (left > 0 && left <= waitMs) Link.LetGoHeard.WaitOne(left);
         }
 
         // Commands that take the light from the keyboard: lights of the light test on, the own backlight off, the
@@ -767,8 +789,11 @@ namespace MxBacklight
                 if (!on) configSeen = config;
                 if ((config[0] != 0) == on)
                 {
-                    if (on && ownLightSentOn) changed = true;       // by LetGoNow, seen only now
-                    ownLightSentOn = false;
+                    if (on)
+                    {
+                        if (ownLightSentOn) changed = true;     // by LetGoNow, seen only now
+                        ownLightSentOn = false;
+                    }
                     OwnLightOff = !on;
                     error = 0;
                     return true;

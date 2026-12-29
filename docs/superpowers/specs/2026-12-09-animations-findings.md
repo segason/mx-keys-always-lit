@@ -224,9 +224,20 @@ Same laptop, on its charger, program 1.3.0 holding the light, a logger writing t
 - **A display that times out does not put this PC to sleep.** The note of 2026-12-18 above took the wrong conclusion from `SC_MONITORPOWER`: Windows treats a display that a command switches off as a sleep. When a timeout switches it off, "the system continues to run and all applications continue to operate normally", on a PC with modern standby too (Microsoft, "Display, sleep, and hibernate idle timers"). The owner also reports that on the charger the lock screen stays on, although `VIDEOCONLOCK` reads 30 s.
 - **A sleep stops the program within half a second or so.** Start > Sleep: display off 13:46:54.438, engine "paused: the display is off" .461, last line of the logger .717, the next one due at 13:46:55.2 never came. Both went on at 13:48:08.8, with the wake.
 - **The keys stayed lit through the sleep** (seen by the owner). The engine's first question of the hand-back was answered only after the wake, and the light test ended at 13:48:09.8.
-- **Commands are written fast and answered late.** After a pause of 1.1 to 1.5 s a write took 1 to 10 ms, its answer 47 to 941 ms (median about 0.6 s; 3 of 14 never came). Of seven commands written within 25 ms the first three were answered, once four.
+- **Commands are written fast and answered late.** After a pause of 1.1 to 1.5 s a write took 1 to 10 ms, its answer 47 to 941 ms (median about 0.6 s; 3 of 14 never came).
+- **Of commands written at once, only the last one in each radio slot counts.** Of seven questions written within 25 ms the third, the sixth and the seventh were answered, now and then the fourth or the fifth too (10 tries). Three first and four more 250 ms later: also only three to five answers. `WriteFile` does not wait for the keyboard to confirm.
+- **`IOCTL_HID_SET_OUTPUT_REPORT` does wait.** Seven of seven were answered, in order, in 10 of 10 tries. The first call waits for the radio (0.05 to 0.9 s), each further one takes about 45 ms. The call blocks until then, also on a handle opened for overlapped use.
+- **Windows delivers what was handed over while the program is stopped.** Six such calls from six threads, and the whole process stopped 8 to 15 ms after the first (`NtSuspendProcess`): all six were answered, in order, in 8 of 9 tries. In the first try the first two got no answer.
 
-So the light is let go with three commands that nobody waits for (`BacklightTarget.LetGoNow`), written on the thread that hears of the display.
+So the light is let go with a series of commands that nobody waits for (`BacklightTarget.LetGoNow` and `HidppLink.HandOver`), on the thread that hears of the display: the light test ended and the own backlight on, both twice, then the hidden features off and the Easy-Switch keys back.
+
+A frame that is under way at that moment can undo a part of it. The keyboard answered a dark frame with "not allowed", because the series had just switched the hidden features off, and the engine switched them on again (step 44.1 of the check at 15:28, once that day; it lights nothing). Since then nothing that is to show a light or a frame does that after the let-go. Only a release still may, because it cannot reach the test without them (step 0d).
+
+In a real sleep of the same day (Start > Sleep, build of 15:05) the owner saw the keys go dark and stay dark, an Easy-Switch key worked while the laptop slept, and nothing pulsed before the sign-in. The log: display off 15:12:39.539, the eight commands handed over by .610, then nothing for 52 s. After the wake the keyboard came back with the light test and the hidden features off.
+
+### The late answers, measured on 2026-12-29
+
+`tests\engine-check.ps1 -Noise 6` failed 3 of its 20 checks: the engine had the backlight and the name at wrong indexes. The code was that of 1.2, and the test had passed until then. The noise asks Root under the engine's software id for two other features. `FindFeatureSet` took FeatureSet for missing after the same foreign answer three times, and without FeatureSet no index is confirmed. With the noise on and 28 lookups, 3 went wrong like that. Since Root is asked for FeatureSet under a software id of its own, none of 63 did.
 
 ## Decisions D1 to D3
 

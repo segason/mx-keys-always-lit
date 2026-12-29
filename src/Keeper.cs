@@ -442,7 +442,7 @@ namespace MxBacklight
                 displayOff = value;
                 if (!value) MayTakeAgain();
                 // Only where a release follows or is under way: not when the settings keep the light on without the display.
-                else if (standbyAtDisplayOff && (Cause != PauseCause.None || show != Show.Normal)) LetGoNow("the display went off");
+                else if (standbyAtDisplayOff && (Cause != PauseCause.None || show != Show.Normal)) LetGoNow("the display went off", false);
                 wake.Set();
             }
         }
@@ -458,7 +458,7 @@ namespace MxBacklight
             asleepSince = Environment.TickCount;
             asleep = true;
             double start = HidppLink.NowMs;
-            LetGoNow("the PC goes to sleep");
+            LetGoNow("the PC goes to sleep", true);     // the release has the time to follow: Windows waits for this call
             wake.Set();
             released.WaitOne(Math.Max(0, waitMs - (int)(HidppLink.NowMs - start)));
         }
@@ -474,19 +474,24 @@ namespace MxBacklight
 
         // The light is let go on every keyboard at once, on the caller's thread, without waiting for the engine or for an
         // answer: at a sleep Windows may stop the program within half a second. The engine's release follows and confirms.
-        private void LetGoNow(string why)
+        private void LetGoNow(string why, bool onlyLight)
         {
             lettingGo = true;
             double start = HidppLink.NowMs;
             int sent = 0;
             foreach (BacklightTarget t in targets)
             {
-                try { sent += t.LetGoNow(); } catch { }
+                try { sent += t.LetGoNow(onlyLight); } catch { }
             }
-            if (sent == 0) return;
-            letGoSent = true;
-            Log(string.Format(CultureInfo.InvariantCulture, "let go of the light at once ({0}): {1} commands sent in {2:F0} ms",
-                why, sent, HidppLink.NowMs - start));
+            if (sent > 0)
+            {
+                letGoSent = true;
+                Log(string.Format(CultureInfo.InvariantCulture, "let go of the light at once ({0}): {1} commands sent in {2:F0} ms",
+                    why, sent, HidppLink.NowMs - start));
+            }
+            // While the window's thread waits in here, "the display is on" can still get through to it. Then it came
+            // before the end of the let-go, which would keep the light away until the display goes off once more.
+            if (!displayOff && !asleep) MayTakeAgain();
         }
 
         private void MayTakeAgain()
@@ -567,7 +572,7 @@ namespace MxBacklight
                         if (SleepComing.WasStopped(now - lastRoundAt, standbyAtDisplayOff))
                         {
                             Interlocked.Exchange(ref wokeAtMs, (long)now);
-                            Log(string.Format(CultureInfo.InvariantCulture, "the PC was asleep for {0:F0} s", (now - lastRoundAt) / 1000));
+                            Log(string.Format(CultureInfo.InvariantCulture, "the program stood still for {0:F0} s, most likely a sleep of the PC", (now - lastRoundAt) / 1000));
                         }
                         lastRoundAt = now;
                         if (rescan || scanSoon || now >= nextScan)
@@ -2153,7 +2158,6 @@ namespace MxBacklight
             }
             s.NextPulseAt = 0;
             if (p.Link.Broken || HidppLink.NowMs < s.NextReleaseAt) return;
-            t.AwaitLetGo(1000);
             int error = 0;
             bool done = true;
             // Kept over the tries, so that the line logged at the end names everything that was undone.
@@ -2347,6 +2351,7 @@ namespace MxBacklight
             {
                 byte[] off = BacklightTarget.BuildSet(config, false, 0xFF);
                 byte[] on = BacklightTarget.BuildSet(config, true, settings.Effect);
+                if (t.LetGo) return;    // the PC goes to sleep: Windows could stop the program between OFF and ON
                 PulseResult r;
                 if (s.Careful || !s.Measured)
                 {
@@ -2373,7 +2378,7 @@ namespace MxBacklight
                         {
                             detail += " | too late to do it again now";
                         }
-                        else if (t.GetConfig(700, 2, out error) != null)
+                        else if (t.GetConfig(700, 2, out error) != null && !t.LetGo)
                         {
                             double wakeAgain = HidppLink.NowMs - again;
                             r = t.PulseConfirmed(off, on, OffWaitMs);
