@@ -376,6 +376,7 @@ namespace MxBacklight
                     while (queue.Count > 4096) queue.Dequeue();
                     Monitor.PulseAll(queue);
                 }
+                if (AnswersLetGo(r.Data)) LetGoHeard.Set();
                 // Software id 0: the device speaks by itself (a key it was told to send here, its battery).
                 Action notified = Notified;
                 if (notified != null && n >= 4 && (r.Data[0] == 0x10 || r.Data[0] == 0x11) && (r.Data[3] & 0x0F) == 0)
@@ -391,6 +392,19 @@ namespace MxBacklight
         /// </summary>
         public volatile Action Notified;
 
+        /// <summary>The software id of commands whose answers nobody waits for one by one (BacklightTarget.LetGoNow).</summary>
+        public const int LetGoId = 0x5;
+
+        /// <summary>Set by the reading thread when an answer to a command sent under LetGoId arrives.</summary>
+        public readonly ManualResetEvent LetGoHeard = new ManualResetEvent(false);
+
+        // Whether a report answers a command sent under LetGoId; an error names the command one byte later.
+        private static bool AnswersLetGo(byte[] b)
+        {
+            if (b.Length < 5 || (b[0] != 0x10 && b[0] != 0x11)) return false;
+            return ((b[2] == 0xFF || b[2] == 0x8F ? b[4] : b[3]) & 0x0F) == LetGoId;
+        }
+
         /// <summary>Writes one raw report (first byte = report id). Returns 0, or a Win32 error code.</summary>
         public int Write(byte[] report, int timeoutMs)
         {
@@ -398,6 +412,7 @@ namespace MxBacklight
             if (c == null || broken || closing) return Native.ERROR_NOT_SUPPORTED;
             lock (c.WriteLock)
             {
+                if (closing) return Native.ERROR_NOT_SUPPORTED;     // Dispose frees the buffers under this lock
                 int len = c.Info.OutLen;
                 byte[] buf = new byte[len];
                 Buffer.BlockCopy(report, 0, buf, 0, Math.Min(report.Length, len));
@@ -561,16 +576,19 @@ namespace MxBacklight
             foreach (Chan c in chans)
             {
                 bool stopped = c.Reader == null || c.Reader.Join(1000);
-                c.Handle.Dispose();
-                if (stopped)
+                lock (c.WriteLock)      // another thread may be writing (BacklightTarget.LetGoNow)
                 {
-                    // Only free the buffers once the reader thread is gone.
-                    Marshal.FreeHGlobal(c.ReadBuf);
-                    Marshal.FreeHGlobal(c.WriteBuf);
-                    Marshal.FreeHGlobal(c.ReadOv);
-                    Marshal.FreeHGlobal(c.WriteOv);
-                    c.ReadEvent.Dispose();
-                    c.WriteEvent.Dispose();
+                    c.Handle.Dispose();
+                    if (stopped)
+                    {
+                        // Only free the buffers once the reader thread is gone.
+                        Marshal.FreeHGlobal(c.ReadBuf);
+                        Marshal.FreeHGlobal(c.WriteBuf);
+                        Marshal.FreeHGlobal(c.ReadOv);
+                        Marshal.FreeHGlobal(c.WriteOv);
+                        c.ReadEvent.Dispose();
+                        c.WriteEvent.Dispose();
+                    }
                 }
             }
             chans.Clear();

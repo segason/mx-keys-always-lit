@@ -178,8 +178,8 @@ try {
     $x = New-Rules @{ PauseWhenDisplayOff = $false }
     Check 'rules, display off without its pause' (Step $x @{ DisplayOff = $true } 100) 'Normal'
 
-    # A PC that sleeps when its display goes off (modern standby, measured on 2026-12-18: Windows stopped the program
-    # within 2 s, on the charger too): no away animations with the display off, and no goodbye when it goes off.
+    # A PC with modern standby: its display going off may be the start of a sleep, and Windows then stops the program
+    # within half a second. So no away animations with the display off, and no goodbye when it goes off.
     $x = New-Rules @{}; $x.f.StandbyAtDisplayOff = $true; [void](Step $x @{ Locked = $true } 100)
     Check 'rules, standby PC, display off ends away at once' (Step $x @{ DisplayOff = $true } 100) 'Dark (the display is off, and the PC sleeps with it)'
     Check 'rules, standby PC, dark ends when the display comes on' (Step $x @{ DisplayOff = $false } 100) 'Normal (the display is on again)'
@@ -187,7 +187,7 @@ try {
     Check 'rules, standby PC, no away at a lock with the display off' (Step $x @{ Locked = $true; DisplayOff = $true } 100) 'Normal'
     $x = New-Rules @{}; $x.f.StandbyAtDisplayOff = $true
     Check 'rules, standby PC, no goodbye when the display goes off' (Step $x @{ DisplayOff = $true } 100) 'Normal'
-    # The display goes off within 10 s (on battery, or on a standby PC): the away animations end with the goodbye.
+    # The display goes off within 10 s (on battery): the away animations end with the goodbye.
     $x = New-Rules @{}; [void](Step $x @{ Locked = $true } 100)
     Check 'rules, display soon ends away with the goodbye' (Step $x @{ DisplaySoon = $true } 100) 'Dark+goodbye (the display goes off soon)'
     $x = New-Rules @{ GoodbyeAnimation = $false }; [void](Step $x @{ Locked = $true } 100)
@@ -281,7 +281,15 @@ try {
     Check 'sleep coming, sleep timeout unknown' (Soon -1 1 -1 -1 5000) 'no'
     Check 'sleep coming, the display timeout is not a sleep' (Soon -1 1 600 30 25) 'no'
 
-    # Whether the display goes off within 10 s (D3): on battery, and on a PC that sleeps with its display.
+    # A PC with modern standby stops the program at a sleep without telling it: a round of the engine that took this
+    # long, in ms, was a sleep. Without modern standby Windows announces the wake itself.
+    $sc = [MxBacklight.SleepComing]
+    Check 'was stopped, 75 s, modern standby' ([string]$sc::WasStopped(75000, $true)) 'True'
+    Check 'was stopped, a slow round of 9 s' ([string]$sc::WasStopped(9000, $true)) 'False'
+    Check 'was stopped, 75 s, no modern standby' ([string]$sc::WasStopped(75000, $false)) 'False'
+
+    # Whether the display goes off within 10 s and the away animations should end before it (D3): on battery only.
+    # On the charger programs keep running when the display times out, also on a PC with modern standby.
     # Display timeout (0 never, below 0 not known), idle seconds, on battery.
     function DisplaySoon([int]$display, [double]$idle, [bool]$battery) {
         $w = [MxBacklight.SleepComing]::DisplayWhy($display, $idle, $battery)
@@ -291,8 +299,8 @@ try {
     Check 'display soon, on battery, 10 s before the display goes off' (DisplaySoon 30 20 $true) 'the display goes off in 10 s, on battery'
     Check 'display soon, on battery, 11 s before the display goes off' (DisplaySoon 30 19 $true) 'no'
     Check 'display soon, display never off' (DisplaySoon 0 5000 $true) 'no'
-    Check 'display soon, display timeout not known' (DisplaySoon -1 5000 $false) 'no'
-    Check 'display soon, on the charger of a PC that sleeps with its display' (DisplaySoon 30 25 $false) 'the display goes off in 5 s, and the PC sleeps with it'
+    Check 'display soon, display timeout not known' (DisplaySoon -1 5000 $true) 'no'
+    Check 'display soon, on the charger' (DisplaySoon 30 25 $false) 'no'
 
     # The power plan as the program reads it, against powercfg. powercfg's last two hex values are the AC and
     # the DC index, in any Windows language. /qh, because some power plans hide the lid action from /q.

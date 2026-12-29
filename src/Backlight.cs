@@ -278,7 +278,19 @@ namespace MxBacklight
             error = HidppLink.ErrTimeout;
             for (int i = 0; i < tries; i++)
             {
-                byte[] r = Link.Request(Device, index, function, args, timeoutMs, out error);
+                byte[] r = null;
+                if (!TakesTheLight(index, function, args)) r = Link.Request(Device, index, function, args, timeoutMs, out error);
+                else
+                {
+                    int written;
+                    lock (takeLock)     // with LetGoNow: no such command goes out after its commands
+                    {
+                        if (letGo) return null;
+                        written = Link.Send(Device, index, function, args, Link.SoftwareId, timeoutMs);
+                    }
+                    if (written != 0) error = HidppLink.ErrWrite;
+                    else r = Link.Receive(Device, index, function, Link.SoftwareId, timeoutMs, out error);
+                }
                 if (r != null) return r;
                 if (error == HidppLink.ErrWrite || Link.Broken) break;
                 if (!retryErrors && error != HidppLink.ErrTimeout) break;
@@ -632,6 +644,87 @@ namespace MxBacklight
             return false;
         }
 
+        // ---- letting go at once -------------------------------------------------------------
+        //
+        // When a PC with modern standby goes to sleep, Windows stops this program within about half a second of
+        // the display going off (measured on 2026-12-29). Handing the light back takes a dozen questions, and the
+        // keyboard's radio naps for 0.3 to 0.9 s before it hears the first: the light stayed on through the sleep.
+        // Writing a command takes 2 to 20 ms, and Windows delivers it also while the program is stopped. Of a quick
+        // burst of seven commands the keyboard answered three, once four, and one or two of the engine may be waiting
+        // already: so at most three are sent, and the one that puts the light out goes first. The keys and every
+        // confirmation are left to the release that follows, right away or after the wake.
+
+        private readonly object takeLock = new object();
+        private volatile bool letGo;
+        private volatile bool ownLightSentOn;   // LetGoNow sent the own backlight on, and no release has seen it yet
+        private volatile bool letGoSent;        // LetGoNow sent something, and nobody has waited for an answer yet
+        private volatile int letGoTick;         // Environment.TickCount then
+        private volatile byte[] configSeen;     // what the keyboard reported when its own backlight was last to go off
+
+        /// <summary>LetGoNow was called: no command that takes the light goes out until TakeAgain.</summary>
+        public bool LetGo { get { return letGo; } }
+
+        /// <summary>
+        /// Lets go of the light without waiting for an answer: the light test ended, the own backlight on, the hidden
+        /// features off. For the moment the PC goes to sleep; may be called from any thread. Until TakeAgain nothing
+        /// that takes the light goes out, not even the second try of a command under way, or the next step of a hold
+        /// that is just starting. What was switched still counts as switched, so the usual release has to follow.
+        /// Returns the number of commands sent.
+        /// </summary>
+        public int LetGoNow()
+        {
+            lock (takeLock) { letGo = true; }
+            bool test = LightTestArmed && hiddenIndex > 0 && lightTestIndex > 0;
+            byte[] config = configSeen;
+            bool own = OwnLightOff && config != null;
+            if (!test && !own) return 0;
+            Link.LetGoHeard.Reset();
+            letGoTick = Environment.TickCount;
+            letGoSent = true;
+            int sent = 0;
+            if (test && Link.Send(Device, lightTestIndex, 2, new byte[] { 0, 0, 0 }, HidppLink.LetGoId, 250) == 0) sent++;
+            if (own)
+            {
+                ownLightSentOn = true;
+                if (Link.Send(Device, Index, 1, BuildSet(config, true, 0xFF), HidppLink.LetGoId, 250) == 0) sent++;
+            }
+            if (test && Link.Send(Device, hiddenIndex, 1, new byte[] { 0 }, HidppLink.LetGoId, 250) == 0) sent++;
+            return sent;
+        }
+
+        /// <summary>The light may be taken again: the display is on, the sleep is over, or a release is done.</summary>
+        public void TakeAgain()
+        {
+            letGo = false;
+        }
+
+        /// <summary>
+        /// Before a release: waits for the keyboard's first answer to LetGoNow, up to waitMs after it was called, so that
+        /// the questions of the release do not crowd out its commands. Returns at once when there is nothing to wait for.
+        /// </summary>
+        public void AwaitLetGo(int waitMs)
+        {
+            if (!letGoSent) return;
+            letGoSent = false;
+            int left = waitMs - unchecked(Environment.TickCount - letGoTick);
+            if (left > 0 && left <= waitMs) Link.LetGoHeard.WaitOne(left);
+        }
+
+        // Commands that take the light from the keyboard: lights of the light test on, the own backlight off, the
+        // Easy-Switch keys to this program.
+        private bool TakesTheLight(int index, int function, byte[] args)
+        {
+            if (args == null) return false;
+            if (lightTestIndex > 0 && index == lightTestIndex && function == 2)
+            {
+                foreach (byte b in args) if (b != 0) return true;
+                return false;
+            }
+            if (index == Index && function == 1) return args.Length > 0 && args[0] == 0;
+            if (reprogIndex > 0 && index == reprogIndex && function == 3) return args.Length > 2 && args[2] == DivertOn;
+            return false;
+        }
+
         // The keyboard answered with a refusal, and asking again would not change that.
         private bool GaveUp(int refusal, out int error)
         {
@@ -671,8 +764,11 @@ namespace MxBacklight
                 Link.StashPending();
                 byte[] config = GetConfig(700, 2, out error);
                 if (config == null || config.Length < 3) return false;
+                if (!on) configSeen = config;
                 if ((config[0] != 0) == on)
                 {
+                    if (on && ownLightSentOn) changed = true;       // by LetGoNow, seen only now
+                    ownLightSentOn = false;
                     OwnLightOff = !on;
                     error = 0;
                     return true;

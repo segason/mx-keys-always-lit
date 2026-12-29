@@ -314,8 +314,8 @@ namespace MxBacklight
     {
         public double NowMs;
         public bool Locked, DisplayOff, Paused, Asleep, SleepSoon;
-        public bool DisplaySoon;            // the display goes off within SleepComing.MarginSeconds (D3: on battery, or on a standby PC)
-        public bool StandbyAtDisplayOff;    // Windows sleeps when the display goes off (modern standby), on the charger too
+        public bool DisplaySoon;            // the display goes off within SleepComing.MarginSeconds, on battery (D3)
+        public bool StandbyAtDisplayOff;    // modern standby: the display going off may be the start of a sleep
         public int LastInputTick;   // GetLastInputInfo; only ever compared for equality, so a wrapped tick does no harm
         public double IdleMs;
         public double SecondsSinceWake = -1;   // since the PC last woke up; below 0 when it did not since the engine started
@@ -388,7 +388,7 @@ namespace MxBacklight
                 else if (displayOnEdge) Become(Show.Normal, "the display is on again");
                 else if (f.LastInputTick != awayStartTick) Become(Show.Normal, "input on this PC");
                 else if (show == Show.Away && f.SleepSoon) Become(Show.Dark, "Windows is about to sleep");
-                // A PC that sleeps with its display stops the program within seconds: no time for a goodbye.
+                // At a sleep a PC with modern standby stops the program within half a second: no time for a goodbye.
                 else if (show == Show.Away && f.DisplayOff && f.StandbyAtDisplayOff) Become(Show.Dark, "the display is off, and the PC sleeps with it");
                 else if (show == Show.Away && f.DisplaySoon)
                 {
@@ -422,8 +422,8 @@ namespace MxBacklight
                 return;
             }
 
-            // The display goes off while somebody may still be there: the goodbye, then the usual pause. Not on a PC that
-            // sleeps with its display: the program may be stopped in the middle of the goodbye.
+            // The display goes off while somebody may still be there: the goodbye, then the usual pause. Not on a PC with
+            // modern standby: if this is a sleep, the program is stopped in the middle of the goodbye.
             if (displayOffEdge && settings.PauseWhenDisplayOff && settings.GoodbyeAnimation && !f.SleepSoon && !f.DisplaySoon
                 && !f.StandbyAtDisplayOff && LightAllowed(f))
             {
@@ -541,9 +541,9 @@ namespace MxBacklight
         }
     }
 
-    // D2 and D3: the away animations end shortly before Windows sleeps, and before the display goes off where that may
-    // stop the program: on battery, and on a PC with modern standby, which sleeps with its display on the charger too
-    // (measured on 2026-12-18: the program stopped within 2 s of the display going off). Nothing plays into a sleep.
+    // D2 and D3: the away animations end shortly before Windows sleeps, and on battery before the display goes off, so
+    // that nothing plays into a sleep. On the charger a display that times out stops no program, also on a PC with modern
+    // standby (Microsoft's documentation of the idle timers); only a sleep does.
     public static class SleepComing
     {
         /// <summary>How long before the sleep or the display timeout the away animations end.</summary>
@@ -571,20 +571,32 @@ namespace MxBacklight
             return null;
         }
 
+        /// <summary>A round of the engine never takes this long, unless Windows stopped the program.</summary>
+        public const double StoppedMs = 10000;
+
         /// <summary>
-        /// Why the display goes off within MarginSeconds, or null when it does not. Asked on battery, and on a PC with
-        /// modern standby; the away animations then end with the goodbye, which has time before the display goes.
+        /// Whether the PC was asleep since the engine's last round. At a sleep a PC with modern standby stops the program
+        /// and tells it neither about the sleep nor about the wake (seen on 2026-12-29).
+        /// </summary>
+        public static bool WasStopped(double roundMs, bool modernStandby)
+        {
+            return modernStandby && roundMs >= StoppedMs;
+        }
+
+        /// <summary>
+        /// Why the away animations should end before the display does, or null: on battery, when the display goes off within
+        /// MarginSeconds. They then end with the goodbye, which has time before the display goes.
         /// </summary>
         /// <param name="displaySeconds">The display timeout that applies now (the locked one while locked): 0 never,
-        /// below 0 not known or not asked.</param>
+        /// below 0 not known.</param>
         /// <param name="idleSeconds">Since the last input on this PC. Input on the lock screen does not count, so while
         /// locked this runs ahead of Windows' own count, never behind it.</param>
-        /// <param name="onBattery">Whether the PC runs on battery, for the reason given.</param>
+        /// <param name="onBattery">Whether the PC runs on battery; on the charger the answer is always null.</param>
         public static string DisplayWhy(int displaySeconds, double idleSeconds, bool onBattery)
         {
-            if (displaySeconds <= 0 || idleSeconds < displaySeconds - MarginSeconds) return null;
+            if (!onBattery || displaySeconds <= 0 || idleSeconds < displaySeconds - MarginSeconds) return null;
             return "the display goes off in " + Math.Max(0, (int)(displaySeconds - idleSeconds)).ToString(CultureInfo.InvariantCulture)
-                + " s, " + (onBattery ? "on battery" : "and the PC sleeps with it");
+                + " s, on battery";
         }
     }
 }

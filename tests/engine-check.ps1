@@ -10,21 +10,23 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -Stress 10   quick lock and unlock cycles
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -Noise 6     late answers on purpose
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -AnimationsOnly   the animation steps alone
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\engine-check.ps1 -SleepOnly   the sleep steps alone
 #
-# -AnimationsOnly runs step 0, the light test steps 0a to 0c and the animation steps 21 to 42 alone,
-# without steps 1 to 20. It takes about five minutes, and its log is bin\engine-animations-log.txt.
+# -AnimationsOnly runs step 0, the light test steps 0a to 0c, the animation steps 21 to 42 and the sleep steps
+# 43 to 46, without steps 1 to 20. It takes about seven minutes, and its log is bin\engine-animations-log.txt.
+# -SleepOnly runs step 0 and the sleep steps 43 to 46 alone: about two minutes, log bin\engine-sleep-log.txt.
 # The animation steps move the mouse pointer by one pixel and back now and then, so that Windows counts input.
 # Does not start while the program runs (quit it from its tray menu) or while the PC was used in the last
 # two minutes. The log goes to bin\, and its last line reads "RESULT: <n> checks, <n> failed, ...".
 # Whatever happens, it leaves the keyboard in its normal state: light test off, hidden features off,
 # own backlight enabled, Easy-Switch keys with the keyboard.
-param([string]$Exe = '', [string]$Out = '', [int]$Stress = 0, [int]$Noise = 0, [int]$MinIdleSeconds = 120, [switch]$AnimationsOnly)
+param([string]$Exe = '', [string]$Out = '', [int]$Stress = 0, [int]$Noise = 0, [int]$MinIdleSeconds = 120, [switch]$AnimationsOnly, [switch]$SleepOnly)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $binDir = Join-Path (Split-Path -Parent $here) 'bin'
 if (-not $Exe) { $Exe = Join-Path $binDir 'MxKeysAlwaysLit.exe' }
 if (-not (Test-Path -LiteralPath $binDir)) { [void](New-Item -ItemType Directory -Path $binDir) }
-if (-not $Out) { $Out = Join-Path $binDir $(if ($Stress -gt 0) { 'engine-stress-log.txt' } elseif ($Noise -gt 0) { 'engine-noise-log.txt' } elseif ($AnimationsOnly) { 'engine-animations-log.txt' } else { 'engine-check-log.txt' }) }
+if (-not $Out) { $Out = Join-Path $binDir $(if ($Stress -gt 0) { 'engine-stress-log.txt' } elseif ($Noise -gt 0) { 'engine-noise-log.txt' } elseif ($AnimationsOnly) { 'engine-animations-log.txt' } elseif ($SleepOnly) { 'engine-sleep-log.txt' } else { 'engine-check-log.txt' }) }
 
 Add-Type -TypeDefinition @'
 using System;
@@ -41,7 +43,13 @@ public static class EngineLog
         string line = DateTime.Now.ToString("HH:mm:ss.fff ") + s;
         lock (gate) { lines.Add(line); File.AppendAllText(Path, line + "\r\n"); }
     }
-    public static void Engine(string s) { Write("   engine: " + s); }
+    public static void Engine(string s) { Write("   engine: " + s); if (s.StartsWith("paused")) running.WaitOne(); }
+
+    // As Windows does to a program when the PC goes to sleep: after Freeze the engine's thread stops at its next line
+    // "paused...", which it logs before it hands anything back. Thaw lets it run on, as after the wake.
+    private static readonly System.Threading.ManualResetEvent running = new System.Threading.ManualResetEvent(true);
+    public static void Freeze() { running.Reset(); }
+    public static void Thaw() { running.Set(); }
     public static Action<string> Sink() { return Engine; }
     public static string[] Snapshot() { lock (gate) { return lines.ToArray(); } }
 
@@ -441,8 +449,8 @@ function Run-AnimationSteps {
     Poke
     Expect-Hold '29b unlock' { $ka.Locked = $false }
 
-    # A PC that sleeps with its display (modern standby): the display going off ends the away animations at once,
-    # without the goodbye (Windows stops the program within seconds), and the light goes.
+    # A PC with modern standby: the display going off ends the away animations at once, without the goodbye
+    # (at a sleep Windows stops the program within half a second), and the light goes. See also steps 43 to 46.
     $ka.StandbyAtDisplayOff = $true
     Lock-Away '29c'
     $g = Count-Log $GOODBYE
@@ -454,7 +462,7 @@ function Run-AnimationSteps {
     Expect-Hold '29d unlock' { $ka.Locked = $false }
     $ka.StandbyAtDisplayOff = $false
 
-    # The display goes off within 10 s (D3: on battery, or on a standby PC): the goodbye, then dark.
+    # The display goes off within 10 s (D3: on battery): the goodbye, then dark.
     Lock-Away '29e'
     $g = Count-Log 'animation goodbye started \(the display goes off soon\)'
     $n = Count-Log $END
@@ -699,6 +707,98 @@ function Check-Played([string]$step, [string]$name, [double]$lateShare, [switch]
 }
 
 # A light of the light test left on with the hidden switch off, as a visit to another computer leaves it.
+# The display goes off because the PC goes to sleep (modern standby): Windows stops the program within half a
+# second, and the keyboard's radio naps for 0.3 to 0.9 s before it hears a question. So the light has to be out
+# without the engine's thread, which stands still here until Thaw.
+function Sleep-Frozen([string]$step, $engine) {
+    $n = Count-Log $END
+    [EngineLog]::Freeze()
+    try {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $engine.DisplayOff = $true
+        $took = [int]$sw.ElapsedMilliseconds
+        Start-Sleep -Milliseconds 1800
+        Check "$step, program stopped, own backlight enabled" (Read-Enabled) '1'
+        Check "$step, program stopped, light test state" (Read-TestQuietly) '00 00 00'
+        Check "$step, program stopped, nothing handed back by the engine yet" ([string](Count-Log $END)) ([string]$n)
+        Note ("      (the display event took $took ms; hidden switch " + (Read-Switch) + ")")
+    }
+    finally { [EngineLog]::Thaw() }
+    Check "$step, handed back after the wake" ([string]((Wait-Log $END $n 9000) -ge 0)) 'True'
+    $last = Last-Log $END
+    Check "$step, own backlight on again, logged" ([string]($last -match $OWNON)) 'True'
+    Check "$step, keys given back, logged" ([string]($last -match $KEYSBACK)) 'True'
+    Start-Sleep -Milliseconds 300
+    Expect-Free $step
+}
+function Run-SleepSteps {
+    $script:kz = New-Object MxBacklight.Keeper((New-Settings), [EngineLog]::Sink())
+    $kz = $script:kz
+    $kz.StandbyAtDisplayOff = $true
+    Expect-Hold '43 start' { $kz.Start() }
+    # At different moments of the hold's one-second rhythm: the engine may be waiting for an answer just then.
+    for ($i = 1; $i -le 3; $i++) {
+        Start-Sleep -Milliseconds (300 * $i)
+        Sleep-Frozen "43.$i sleep during a hold" $kz
+        Expect-Hold "43.$i wake" { $kz.DisplayOff = $false } -NoOwnLine
+    }
+    # The PC goes to sleep while the light is only just being taken: nothing counts as held yet, but the commands are
+    # on their way.
+    Expect-Release '45 before' 'paused' { $kz.DisplayOff = $true }
+    foreach ($wait in 60, 250, 450, 700, 1000) {
+        $kz.DisplayOff = $false
+        Start-Sleep -Milliseconds $wait
+        [EngineLog]::Freeze()
+        try {
+            $kz.DisplayOff = $true
+            Start-Sleep -Milliseconds 2200
+            Check "45 sleep $wait ms into a new hold, own backlight enabled" (Read-Enabled) '1'
+            Check "45 sleep $wait ms into a new hold, light test state" (Read-TestQuietly) '00 00 00'
+        }
+        finally { [EngineLog]::Thaw() }
+        Start-Sleep -Milliseconds 2500
+    }
+    Expect-Free '45 after the wake'
+    $kz.Stop()
+    $script:kz = $null
+    Expect-Free '43 end'
+
+    $script:sa = New-Settings
+    $script:sa.Animations = $true
+    $script:sa.AwayAnimation = 'pulse'
+    $script:ka = New-Object MxBacklight.Keeper($script:sa, [EngineLog]::Sink())
+    $ka = $script:ka
+    $ka.StandbyAtDisplayOff = $true
+    Expect-Hold '44 start with animations' { $ka.Start() }
+    for ($i = 1; $i -le 2; $i++) {
+        Lock-Away "44.$i"
+        Start-Sleep -Milliseconds (2000 + 370 * $i)
+        Sleep-Frozen "44.$i sleep during the away animations" $ka
+        $ka.DisplayOff = $false
+        Start-Sleep -Milliseconds 500
+        Expect-Hold "44.$i unlock" { $ka.Locked = $false } -NoOwnLine
+    }
+    # Windows reports the lock of a sleep only after the wake: no away animations while somebody signs in again.
+    $n = Count-Log $AWAY
+    $w = Count-Log 'the PC was asleep for'
+    [EngineLog]::Freeze()
+    try {
+        $ka.DisplayOff = $true
+        Start-Sleep -Milliseconds 11500
+        $ka.Locked = $true
+        $ka.DisplayOff = $false
+    }
+    finally { [EngineLog]::Thaw() }
+    Start-Sleep -Milliseconds 4000
+    Check '46 the sleep was noticed' ([string]((Count-Log 'the PC was asleep for') -gt $w)) 'True'
+    Check '46 no away animations at the sign-in' ([string](Count-Log $AWAY)) ([string]$n)
+    Expect-Free '46 locked after the wake'
+    Expect-Hold '46 unlock' { $ka.Locked = $false } -NoOwnLine
+    $ka.Stop()
+    $script:ka = $null
+    Expect-Free '44 end'
+}
+
 function Leave-LightTest {
     Set-Switch 1
     [void](Req $script:iTest 2 ([byte[]](0x01, 0, 0x04)))
@@ -845,19 +945,24 @@ if ($Stress -gt 0) {
 
 $script:ka = $null
 $script:kw = $null
-if ($AnimationsOnly) {
+$script:kz = $null
+if ($AnimationsOnly -or $SleepOnly) {
     try {
         Find-Features
         Clear-Before; Expect-Free '0 before'
-        Run-LightTestSteps
-        Run-AnimationSteps
+        if ($AnimationsOnly) {
+            Run-LightTestSteps
+            Run-AnimationSteps
+        }
+        Run-SleepSteps
     }
     catch {
         $script:Fails++
         Note ("ERROR " + $_.Exception.Message + " at line " + $_.InvocationInfo.ScriptLineNumber)
     }
     finally {
-        foreach ($e in @($script:ka, $script:kw)) { if ($null -ne $e) { try { $e.Stop() } catch { } } }
+        [EngineLog]::Thaw()
+        foreach ($e in @($script:ka, $script:kw, $script:kz)) { if ($null -ne $e) { try { $e.Stop() } catch { } } }
         if ($null -ne $script:T) {
             try { Clean-Up } catch { Note ("cleanup failed: " + $_.Exception.Message) }
             try { $script:T.Link.Dispose() } catch { }
@@ -1060,13 +1165,15 @@ try {
     Expect-Free '20 end'
 
     Run-AnimationSteps
+    Run-SleepSteps
 }
 catch {
     $script:Fails++
     Note ("ERROR " + $_.Exception.Message + " at line " + $_.InvocationInfo.ScriptLineNumber)
 }
 finally {
-    foreach ($e in @($k, $k2, $k3, $k4, $k5, $script:ka, $script:kw)) { if ($null -ne $e) { try { $e.Stop() } catch { } } }
+    [EngineLog]::Thaw()
+    foreach ($e in @($k, $k2, $k3, $k4, $k5, $script:ka, $script:kw, $script:kz)) { if ($null -ne $e) { try { $e.Stop() } catch { } } }
     if ($null -ne $script:T) {
         # Whatever happened above, leave the keyboard as it was found.
         try { Clean-Up } catch { Note ("cleanup failed: " + $_.Exception.Message) }
