@@ -67,6 +67,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+          # Otherwise git goes on using the workflow's own token, which may only read, and Claude's push is refused.
+          persist-credentials: false
 
       - name: Install Mono's C# compiler
         run: |
@@ -132,7 +134,7 @@ jobs:
 
             ## What to look for
 
-            What goes wrong when someone uses the program: bugs, crashes, hangs, a keyboard left in the wrong state, a broken rule of `CLAUDE.md`, a document that is no longer true. For each problem, name the situation in which it goes wrong and what happens then. If you cannot, drop it. No remarks on style, no praise, and nothing that the earlier comments already say.
+            What goes wrong when someone uses the program: bugs, crashes, hangs, a keyboard left in the wrong state, a broken rule of `CLAUDE.md`, a document that is no longer true. For each problem, name the situation in which it goes wrong and what happens then. If you cannot, drop it. No remarks on style, no praise. If the earlier comments already name a problem, do not comment on it again, but fix it like any other if it is still there.
 
             ## What to fix
 
