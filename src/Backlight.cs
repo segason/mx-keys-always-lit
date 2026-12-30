@@ -628,7 +628,7 @@ namespace MxBacklight
                     cannotAsk = true;       // a keyboard that cannot be asked: the answer above has to do
                     break;
                 }
-                ended = state.Length >= 1 && state[0] == 0;     // byte 1 holds the backlight
+                ended = state.Length >= 3 && state[0] == 0 && state[1] == 0 && state[2] == 0;
             }
             if (!ended && !cannotAsk)
             {

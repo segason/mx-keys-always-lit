@@ -118,11 +118,13 @@ One line per frame: byte 1 and byte 3 of the light test in hex, then the time in
 00 00 560
 ```
 
+On 2026-12-30 the owner found the goodbye slow, and it became quicker: `03 00` for 300 ms, the five sweep frames 100 ms each (the shortest frame the flash rule allows, D6), then `00 00` for 560 ms, 1360 ms in all. `src/Animations.cs` holds the current table.
+
 All seven keep the flash rule, checked by the script's rule checker, which first checks itself on 8 examples: backlight switch-ons at least 400 ms apart and at most 2 a second over a round, frames at least 100 ms, red alone at most 1000 ms in a row, one-shots at most 2000 ms, only bits of the light map.
 
 ## D6: the shortest frame is 100 ms
 
-The plan's rule: keep 100 ms unless more than 1 frame in 20 is answered more than 50 ms after its planned time. With the player of run 3, none of its 96 frames was that late (worst 48 ms), so D6 stays 100 ms, as the design's "about 10 frames per second at most" says. Frame length was not what made frames late in runs 1 and 2 (see below). The built-in tables' shortest frame is now 190 ms.
+The plan's rule: keep 100 ms unless more than 1 frame in 20 is answered more than 50 ms after its planned time. With the player of run 3, none of its 96 frames was that late (worst 48 ms), so D6 stays 100 ms, as the design's "about 10 frames per second at most" says. Frame length was not what made frames late in runs 1 and 2 (see below). The built-in tables' shortest frame was then 190 ms; since the quicker goodbye of 2026-12-30 it is 100 ms.
 
 A frame close to 100 ms would not show shorter but longer: the player holds a frame at least 100 ms from its answer, and the next frame then takes one exchange, about 40 ms. Such a frame would show about 140 ms, and the next one would land up to about 55 ms late.
 

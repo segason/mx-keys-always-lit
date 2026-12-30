@@ -69,7 +69,7 @@ The seven animations:
 | arrival | a keyboard came from another computer | The Easy-Switch light of this computer blinks twice, then the backlight. |
 | goodbye | before the light goes out | The battery light orange, a sweep back from the battery light to Caps Lock, then dark. |
 
-The away animations take turns, 30 seconds each (`AwayCycleSeconds`), or only the one named in `AwayAnimation` plays. Hello, arrival and goodbye last about 1.9 seconds.
+The away animations take turns, 30 seconds each (`AwayCycleSeconds`), or only the one named in `AwayAnimation` plays. Hello and arrival last about 1.9 seconds, goodbye about 1.4 seconds.
 
 **The only colors are the green, red and orange of the battery light.** Orange is green and red together. The backlight is white, one light for the whole keyboard, and every light is either on or off, at one brightness. Nothing else on the keyboard has a color that a program could switch on (see [How animations work](#how-animations-work)).
 
