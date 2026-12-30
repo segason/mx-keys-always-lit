@@ -11,6 +11,7 @@ Notes for Claude Code, and for anyone else who changes this program. Read `READM
 - `src/Animations.cs`: the animations as data, the flash rule, and the rules for when the away animations play. Nothing in it talks to a keyboard.
 - `tests/engine-check.ps1`: drives the real engine against a real keyboard (see Testing).
 - `tests/animation-check.ps1`: the checks that need no keyboard.
+- `.github/workflows/checks-and-review.yml` and `.github/scripts/push-fix.sh`: what GitHub does with pull requests (see Pull requests).
 
 ## Building
 
@@ -60,6 +61,19 @@ A 0 bit does not switch a light off: it leaves that light to the keyboard. Each 
 - `tests\animation-check.ps1` checks what needs no keyboard: the animations against the flash rule, the settings, the rules for when the away animations play, the rule for hello or arrival, and the power plan values read for "sleep coming" (against `powercfg`). It takes a few seconds, may run while the program runs and the PC is in use, and has to end with `0 failed` on the last line of its log in `bin\`.
 - The check recognises the engine's log lines by their text, so a log sentence that changes may need the same change in the script.
 - What the eye sees cannot be measured from the PC: a blink, a dip, the brightness. Ask a person to look, and give them short, guided steps.
+
+## Pull requests
+
+GitHub builds every pull request on Windows and runs `tests\animation-check.ps1`, and does the same for every push to `main`. It has no keyboard, so `tests\engine-check.ps1` still has to be run by hand.
+
+After that, Claude reviews the pull request, comments on the lines, and pushes one commit if something is clearly broken:
+
+- This happens at every push, except while the pull request is a draft. Keep it a draft while you push often: each review counts towards the owner's Claude plan.
+- After a fix by Claude, pull before you push again.
+- The label `run the keyboard check before merging` means that Claude's fix changed keyboard code, and nothing has tested it yet. Run `tests\engine-check.ps1`, then take the label off.
+- There is no review for a pull request from a fork, and none for one that changes the workflow file. A pull request that conflicts with `main` gets no build either, until the conflict is solved.
+
+Claude can push only with `.github/scripts/push-fix.sh`. The reasons behind all this are in `docs/superpowers/specs/2026-12-29-auto-review-and-fix-design.md`.
 
 ## Not known yet
 
