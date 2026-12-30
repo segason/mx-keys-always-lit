@@ -139,12 +139,12 @@ namespace MxBacklight
 
         // Orange, the sweep from right to left, then dark.
         public static readonly Animation Goodbye = Make("goodbye", false,
-            0x03, 0x00, 375,
-            0x03, 0x04, 190,
-            0x00, 0x06, 190,
-            0x00, 0x03, 190,
-            0x08, 0x01, 190,
-            0x08, 0x00, 190,
+            0x03, 0x00, 300,
+            0x03, 0x04, 90,
+            0x00, 0x06, 90,
+            0x00, 0x03, 90,
+            0x08, 0x01, 90,
+            0x08, 0x00, 90,
             0x00, 0x00, 560);
 
         // The order of the away cycle.

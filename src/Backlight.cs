@@ -601,13 +601,13 @@ namespace MxBacklight
             // The test is ended even if no hold was ever confirmed: the keyboard may have taken one
             // whose answer got lost. And the answer to "end the test" is not taken as proof, see the
             // notes above: the keyboard is asked for the state of the test until it reads "all off".
-            byte[] off = new byte[] { 0, 0, 0 };
+            byte[] allDark = new byte[3];
             bool ended = false;
             bool cannotAsk = false;
             for (int round = 0; round < 5 && !ended; round++)
             {
                 Link.StashPending();
-                byte[] r = CallFeature(lightTestIndex, 2, off, 700, 2, false, out error);
+                byte[] r = CallFeature(lightTestIndex, 2, allDark, 700, 2, false, out error);
                 if (r == null && error == NotAllowed)
                 {
                     // The switch is off: the keyboard was switched off and on, or it took an earlier
@@ -628,7 +628,7 @@ namespace MxBacklight
                     cannotAsk = true;       // a keyboard that cannot be asked: the answer above has to do
                     break;
                 }
-                ended = state.Length >= 3 && state[0] == 0 && state[1] == 0 && state[2] == 0;
+                ended = state.Length >= 1 && state[0] == 0;     // byte 1 holds the backlight
             }
             if (!ended && !cannotAsk)
             {
