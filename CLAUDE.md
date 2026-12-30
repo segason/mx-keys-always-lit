@@ -74,6 +74,7 @@ After that, Claude reviews the pull request, comments on the lines, and pushes o
 - After a fix by Claude, pull before you push again.
 - The label `run the keyboard check before merging` means that Claude's fix changed keyboard code, and nothing has tested it yet. Run `tests\engine-check.ps1`, then take the label off.
 - There is no review for a pull request from a fork, and none for one that changes the workflow file. A pull request that conflicts with `main` gets no build either, until the conflict is solved.
+- The secret `CLAUDE_CODE_OAUTH_TOKEN` holds the token for the owner's Claude plan, and it lasts one year (the first one until the end of December 2027). When the review job fails without a reason, it has probably run out: make a new one with `claude setup-token` and store it with `gh secret set CLAUDE_CODE_OAUTH_TOKEN`.
 
 Claude can push only with `.github/scripts/push-fix.sh`. The reasons behind all this are in `docs/superpowers/specs/2026-12-29-auto-review-and-fix-design.md`.
 

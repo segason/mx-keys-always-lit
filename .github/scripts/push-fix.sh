@@ -11,6 +11,10 @@ pr=$(jq -r .pull_request.number "$GITHUB_EVENT_PATH")
 reviewed=$(jq -r .pull_request.head.sha "$GITHUB_EVENT_PATH")
 branch=$(jq -r .pull_request.head.ref "$GITHUB_EVENT_PATH")
 
+if [ "$branch" = "$(jq -r .repository.default_branch "$GITHUB_EVENT_PATH")" ]; then
+  echo "Nothing pushed: this pull request comes from $branch itself, and Claude never pushes there."
+  exit 1
+fi
 if [ "$(git rev-parse HEAD)" != "$reviewed" ]; then
   echo "Nothing pushed: this run has made its commit already, and it gets only one."
   exit 1
@@ -26,6 +30,13 @@ git reset --quiet
 git add --all -- src tests docs README.md '*.cmd'
 if git diff --cached --quiet; then
   echo "Nothing pushed: no file in src, tests, docs, README.md or *.cmd has changed."
+  exit 1
+fi
+
+# After a merge the fix would never reach main, and it would bring a deleted branch back.
+state=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq .state)
+if [ "$state" != open ]; then
+  echo "Nothing pushed: the pull request was merged or closed in the meantime."
   exit 1
 fi
 git commit --quiet --file "$message"

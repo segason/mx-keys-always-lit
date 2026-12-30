@@ -17,13 +17,13 @@ The owner wants every change to this repository reviewed, and clear problems fix
 | A push to `main` | yes | no | no |
 
 - **Build and checks**: `build.cmd`, then `tests\animation-check.ps1`. GitHub has no keyboard, so `tests\engine-check.ps1` stays a step for a person.
-- **Review**: Claude waits for the checks and reads their output, also when they failed. It comments on the line of each problem and ends with one summary. It does not repeat what an earlier review of the same pull request said.
+- **Review**: Claude waits for the checks and reads their output, also when they failed. It comments on the line of each problem and ends with one summary. It does not repeat what an earlier review of the same pull request said, but a clear bug that is still there gets its fix.
 - **Fixes**: clear bugs and failed checks, in one commit. What is a choice for the owner stays a comment.
 - **Fixes in keyboard code** are pushed too, although GitHub cannot test them. The pull request then gets the label `run the keyboard check before merging`. Keyboard code is `src/Hidpp.cs`, `src/Backlight.cs`, `src/Keeper.cs` and `tests/engine-check.ps1`.
 
 ## Rules
 
-- Claude never merges, never pushes to `main` and never forces a push. Its only way to push is one script, which commits only the program's own files, once for each run.
+- Claude never merges, never pushes to `main` and never forces a push. Its only way to push is one script, which commits only the program's own files, once for each run, and only while the pull request is open.
 - No loops: Claude's own push starts the build and the checks, never another review.
 - A newer push by the owner stops the review of the one before it.
 - The repository is public. Forks get no secrets, and of the comments on a pull request Claude is given only its own and the owner's.
