@@ -291,6 +291,9 @@ namespace MxBacklight
         private volatile bool sleepSoon;
         private volatile bool displaySoon;
         private volatile bool standbyAtDisplayOff;
+        private volatile bool lettingGo;        // the PC goes to sleep: LetGoNow was called, and the light may not be taken
+        private volatile bool letGoSent;        // and it sent something
+        private volatile BacklightTarget[] targets = new BacklightTarget[0];    // the keyboards found, for LetGoNow
         private readonly AwayRules away;
         private volatile Show show = Show.Normal;
         private string awayWhy = "";        // why the away animations started, for keyboards that join them
@@ -334,8 +337,8 @@ namespace MxBacklight
         }
 
         /// <summary>
-        /// The display goes off within SleepComing.MarginSeconds where that may stop the program (D3: on battery, or on a
-        /// PC with modern standby): the away animations end with the goodbye. Meant to be set every second.
+        /// The display goes off within SleepComing.MarginSeconds, on battery (D3): the away animations end with the goodbye.
+        /// Meant to be set every second.
         /// </summary>
         public bool DisplaySoon
         {
@@ -349,8 +352,9 @@ namespace MxBacklight
         }
 
         /// <summary>
-        /// Windows sleeps when the display goes off (modern standby), on the charger too: the away animations do not play
-        /// with the display off, and no goodbye plays when it goes off.
+        /// The PC has modern standby: its display going off may be the start of a sleep, and Windows then stops this program
+        /// within half a second. So the light is let go at once, the away animations do not play with the display off, and
+        /// no goodbye plays when it goes off.
         /// </summary>
         public bool StandbyAtDisplayOff
         {
@@ -433,7 +437,14 @@ namespace MxBacklight
         public bool DisplayOff
         {
             get { return displayOff; }
-            set { displayOff = value; wake.Set(); }
+            set
+            {
+                displayOff = value;
+                if (!value) MayTakeAgain();
+                // Only where a release follows or is under way: not when the settings keep the light on without the display.
+                else if (standbyAtDisplayOff && (Cause != PauseCause.None || show != Show.Normal)) LetGoNow("the display went off", false);
+                wake.Set();
+            }
         }
 
         /// <summary>
@@ -446,16 +457,51 @@ namespace MxBacklight
             released.Reset();
             asleepSince = Environment.TickCount;
             asleep = true;
+            double start = HidppLink.NowMs;
+            LetGoNow("the PC goes to sleep", true);     // the release has the time to follow: Windows waits for this call
             wake.Set();
-            released.WaitOne(waitMs);
+            released.WaitOne(Math.Max(0, waitMs - (int)(HidppLink.NowMs - start)));
         }
 
         /// <summary>Call when the PC wakes up.</summary>
         public void WakeUp()
         {
             asleep = false;
+            if (!displayOff) MayTakeAgain();
             Interlocked.Exchange(ref wokeAtMs, (long)HidppLink.NowMs);
             RescanSoon();
+        }
+
+        // The light is let go on every keyboard at once, on the caller's thread, without waiting for the engine or for an
+        // answer: at a sleep Windows may stop the program within half a second. The engine's release follows and confirms.
+        private void LetGoNow(string why, bool onlyLight)
+        {
+            lettingGo = true;
+            double start = HidppLink.NowMs;
+            int sent = 0;
+            foreach (BacklightTarget t in targets)
+            {
+                try { sent += t.LetGoNow(onlyLight); } catch { }
+            }
+            if (sent > 0)
+            {
+                letGoSent = true;
+                Log(string.Format(CultureInfo.InvariantCulture, "let go of the light at once ({0}): {1} commands sent in {2:F0} ms",
+                    why, sent, HidppLink.NowMs - start));
+            }
+            // While the window's thread waits in here, "the display is on" can still get through to it. Then it came
+            // before the end of the let-go, which would keep the light away until the display goes off once more.
+            if (!displayOff && !asleep) MayTakeAgain();
+        }
+
+        private void MayTakeAgain()
+        {
+            lettingGo = false;
+            foreach (BacklightTarget t in targets) t.TakeAgain();
+            if (!letGoSent) return;
+            // The engine may not have seen the pause at all: it looks at the own backlight and the keys again at once.
+            letGoSent = false;
+            reconsider = true;
         }
 
         /// <summary>Call when devices were plugged in or removed, or when the PC wakes up.</summary>
@@ -513,6 +559,7 @@ namespace MxBacklight
         {
             Log("engine started: " + settings);
             startedAt = HidppLink.NowMs;
+            double lastRoundAt = startedAt;
             double nextScan = 0;
             nextStatsAt = HidppLink.NowMs + StatsEveryMs;
             try
@@ -522,6 +569,12 @@ namespace MxBacklight
                     try
                     {
                         double now = HidppLink.NowMs;
+                        if (SleepComing.WasStopped(now - lastRoundAt, standbyAtDisplayOff))
+                        {
+                            Interlocked.Exchange(ref wokeAtMs, (long)now);
+                            Log(string.Format(CultureInfo.InvariantCulture, "the program stood still for {0:F0} s, most likely a sleep of the PC", (now - lastRoundAt) / 1000));
+                        }
+                        lastRoundAt = now;
                         if (rescan || scanSoon || now >= nextScan)
                         {
                             bool forced = rescan;
@@ -553,6 +606,7 @@ namespace MxBacklight
                         {
                             // The sleep was called off, or its wake-up call got lost: somebody is using the PC.
                             asleep = false;
+                            if (!displayOff) MayTakeAgain();
                             Interlocked.Exchange(ref wokeAtMs, (long)HidppLink.NowMs);
                             Log("the PC is in use again");
                         }
@@ -560,7 +614,7 @@ namespace MxBacklight
                         PauseCause cause = Cause;
                         bool pausedNow = PausedNow(cause);
                         // A user pause or a sleep also cuts a short animation; the other pauses let it finish first.
-                        bool cutShort = cause == PauseCause.User || cause == PauseCause.Sleep;
+                        bool cutShort = cause == PauseCause.User || cause == PauseCause.Sleep || (lettingGo && pausedNow);
                         if (pausedNow != wasPaused)
                         {
                             wasPaused = pausedNow;
@@ -1224,6 +1278,7 @@ namespace MxBacklight
             Mark(p, s, Open.Test);
             if (!t.LightTestHold(out error))
             {
+                if (t.LetGo) return;        // the PC goes to sleep: the next round hands the light back
                 if (BacklightTarget.Refused(error))
                 {
                     // The keyboard answered, with a refusal. Asking again would not change that.
@@ -1714,6 +1769,7 @@ namespace MxBacklight
             double sentAt = HidppLink.NowMs;
             if (!t.LightTestShow(lights, first ? FirstFrameWaitMs : ReadWaitMs, out error))
             {
+                if (t.LetGo) return false;  // the PC goes to sleep: the next round ends the animation
                 if (BacklightTarget.Refused(error))
                 {
                     Log(string.Format(CultureInfo.InvariantCulture,
@@ -2295,6 +2351,7 @@ namespace MxBacklight
             {
                 byte[] off = BacklightTarget.BuildSet(config, false, 0xFF);
                 byte[] on = BacklightTarget.BuildSet(config, true, settings.Effect);
+                if (t.LetGo) return;    // the PC goes to sleep: Windows could stop the program between OFF and ON
                 PulseResult r;
                 if (s.Careful || !s.Measured)
                 {
@@ -2321,7 +2378,7 @@ namespace MxBacklight
                         {
                             detail += " | too late to do it again now";
                         }
-                        else if (t.GetConfig(700, 2, out error) != null)
+                        else if (t.GetConfig(700, 2, out error) != null && !t.LetGo)
                         {
                             double wakeAgain = HidppLink.NowMs - again;
                             r = t.PulseConfirmed(off, on, OffWaitMs);
@@ -2581,11 +2638,13 @@ namespace MxBacklight
         private void PublishStatus()
         {
             List<KeyboardStatus> list = new List<KeyboardStatus>();
+            List<BacklightTarget> found = new List<BacklightTarget>();
             foreach (Port p in ports)
             {
                 foreach (Slot s in p.Slots)
                 {
                     if (s.Target == null) continue;
+                    found.Add(s.Target);
                     KeyboardStatus k = new KeyboardStatus();
                     k.Name = Label(s);
                     k.Transport = s.Target.Transport;
@@ -2604,6 +2663,7 @@ namespace MxBacklight
                     list.Add(k);
                 }
             }
+            targets = found.ToArray();
             lock (statusLock) { status = list.ToArray(); }
         }
 

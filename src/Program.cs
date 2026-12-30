@@ -18,8 +18,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("MX Keys Always Lit")]
 [assembly: AssemblyProduct("MX Keys Always Lit")]
 [assembly: AssemblyDescription("Keeps the backlight of a Logitech MX Keys keyboard on")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.3.1.0")]
+[assembly: AssemblyFileVersion("1.3.1.0")]
 
 namespace MxBacklight
 {
@@ -421,8 +421,8 @@ Verbose = no
         private static extern bool GetPwrCapabilities([Out] byte[] capabilities);
 
         /// <summary>
-        /// Whether the PC has modern standby (S0 low power idle): it then sleeps when its display goes off, on the charger
-        /// too, and Windows stops desktop programs within seconds. AoAc of SYSTEM_POWER_CAPABILITIES, byte 20 of 76.
+        /// Whether the PC has modern standby (S0 low power idle): a sleep then starts with the display going off, and Windows
+        /// stops desktop programs within half a second. AoAc of SYSTEM_POWER_CAPABILITIES, byte 20 of 76.
         /// </summary>
         public static bool ModernStandby()
         {
@@ -610,7 +610,7 @@ Verbose = no
         private bool closing;
         private bool displayKnown;
         private bool lidClosed;
-        private bool modernStandby;         // Windows sleeps when the display goes off, on the charger too
+        private bool modernStandby;         // a sleep starts with the display going off, and stops the program at once
         private bool lidKnown;              // Windows reported the lid once: its first report is the state as found
         private double lidClosedAt = -1;    // when the lid was closed while the program ran; -1 when open or closed before
 
@@ -639,7 +639,7 @@ Verbose = no
             keeper = new Keeper(settings, log.Write);
             modernStandby = PowerPlan.ModernStandby();
             keeper.StandbyAtDisplayOff = modernStandby;
-            if (modernStandby) log.Write("this PC sleeps when its display goes off (modern standby): the away animations end before the display does");
+            if (modernStandby) log.Write("this PC has modern standby: the light is let go the moment the display goes off, because a sleep stops this program right after");
 
             iconOn = MakeIcon(true);
             iconOff = MakeIcon(false);
@@ -810,9 +810,8 @@ Verbose = no
         }
 
         // Whether Windows is about to sleep (SleepComing): the lid was just closed and closing it does something, or the
-        // idle time comes within 10 s of the sleep timeout. And whether the display goes off within 10 s (D3): asked on
-        // battery, and on a PC with modern standby, which sleeps with its display. Each value is read for the current
-        // power source.
+        // idle time comes within 10 s of the sleep timeout. And whether the display goes off within 10 s, on battery (D3).
+        // Each value is read for the current power source.
         private void CheckSleepSoon()
         {
             if (closing) return;
@@ -828,7 +827,7 @@ Verbose = no
                 if (settings.Verbose) log.Write(soon ? "sleep coming: " + why : "sleep no longer coming");
                 keeper.SleepSoon = soon;
             }
-            int display = battery || modernStandby ? PowerPlan.DisplayTimeoutSeconds(battery, keeper.Locked) : -1;
+            int display = battery ? PowerPlan.DisplayTimeoutSeconds(true, keeper.Locked) : -1;
             string displayWhy = SleepComing.DisplayWhy(display, idle, battery);
             bool displaySoon = displayWhy != null;
             if (displaySoon != keeper.DisplaySoon)
